@@ -855,7 +855,10 @@ proc loadcmds {} {
                     foreach xa [split $a ";"] {
                         set a [string trim $xa]
                         set cmd [lindex [split $a] 0]
-                        set a [lrange [split $a] 1 end]
+                        # -- pass the remainder on as TEXT, not as a Tcl list.  a list renders with
+                        # -- list quoting, so an argument beginning with '#' comes back brace-wrapped
+                        # -- ({#chan}) and every command's optional ?chan? argument stops resolving
+                        set a [arg:tail $a 1]
                         if {[info exists armbind(cmd,$cmd,pub)]} {
                             set prefix $armbind(cmd,$cmd,pub)
                             # -- redirect to cmd proc
@@ -924,7 +927,8 @@ proc loadcmds {} {
         proc $prefix:msg:$cmd {n uh h a} {
             set prefix [lindex [split [lindex [info level 0] 0] :] 2]
             set cmd [lindex [split [lindex [info level 0] 0] :] 4]
-            coroexec arm::$prefix:cmd:$cmd msg $n $uh $h [split $a]
+            # -- pass the argument on as TEXT, not as a Tcl list (see userdb:pub:cmd)
+            coroexec arm::$prefix:cmd:$cmd msg $n $uh $h $a
         }
     
         # -- allow for command shortcuts?
@@ -980,8 +984,11 @@ if {[cfg:get char:nick *] || [cfg:get char:glob *]} {
             # -- nick complete used
             if {[string index $first end] eq ":"} { set continue 1 }
 
-            if {$continue} {            
+            if {$continue} {
                 # -- initiating a command
+                # -- keep the line verbatim: the dispatches below must pass TEXT, not a Tcl list,
+                # -- or an argument beginning with '#' arrives brace-wrapped and ?chan? never resolves
+                set otext $text
                 set text [split $text]
                 set second [lindex $text 1]
 
@@ -989,11 +996,11 @@ if {[cfg:get char:nick *] || [cfg:get char:glob *]} {
                 if {[info command ask:query] ne "" && [cfg:get ask:cmdnick] eq 1 && $first ne "*"} {
                     if {$second ne "and"} {
                         # -- send to openAI plugin for 'ask' command
-                        coroexec arm::arm:cmd:ask pub $nick $uhost $hand $chan [lrange [split $text] 1 end]
+                        coroexec arm::arm:cmd:ask pub $nick $uhost $hand $chan [arg:tail $otext 1]
                         return;
                     } else {
                         # -- send to openAI plugin for 'and' command
-                        coroexec arm::arm:cmd:and pub $nick $uhost $hand $chan [lrange [split $text] 2 end]
+                        coroexec arm::arm:cmd:and pub $nick $uhost $hand $chan [arg:tail $otext 2]
                         return;
                     }
                 } else {
@@ -1006,11 +1013,11 @@ if {[cfg:get char:nick *] || [cfg:get char:glob *]} {
                     if {$res eq ""} {
                         if {$second eq "login"} {
                             # -- public channel login (with no other params, for self-login)
-                            coroexec arm::userdb:pub:login $nick $uhost $hand $chan [lrange [split $text] 2 end]
+                            coroexec arm::userdb:pub:login $nick $uhost $hand $chan [arg:tail $otext 2]
                         }
                     } else {
                         # -- result is proc name, redirect to command proc
-                        coroexec $res pub $nick $uhost $hand $chan [lrange [split $text] 2 end]
+                        coroexec $res pub $nick $uhost $hand $chan [arg:tail $otext 2]
                         return;
                     }
                 }
@@ -1045,7 +1052,7 @@ namespace eval arm {
 # ------------------------------------------------------------------------------------------------
 
 # -- this revision is used to match the DB revision for use in upgrades and migrations
-set cfg(revision) "2026092700"; # -- YYYYMMDDNN (allows for 100 revisions in a single day)
+set cfg(revision) "2026122200"; # -- YYYYMMDDNN (allows for 100 revisions in a single day)
 set cfg(version) "v5.1-custom";        # -- script version
 #set cfg(version) "v[lindex [exec grep version ./armour/.version] 1]"; # -- script version
 #set cfg(revision) [lindex [exec grep revision ./armour/.version] 1];  # -- YYYYMMDDNN (allows for 100 revisions in a single day)
@@ -3639,16 +3646,21 @@ proc bot:recv:port {bot cmd text} {
     variable data:kicks;    # -- stores list of recently kicked nicknames for a channel (by chan)
     variable data:chanban;  # -- state: tracks recently banned masks for a channel (by 'chan,mask')
     
-    lassign $text nick ident host ip host chan;  # -- target and chan can be '0' if manual scan
-    set openports [lrange $text 4 end]
-    
+    # -- wire format, from the putbot in bot:send:port:
+    #      recv:port <nick> <ident> <host> <ip> <chan> <openports...>
+    #    this used to lassign a second "host" between ip and chan, which shifted chan onto the
+    #    first open port, and then took openports from index 4 (the chan) rather than 5.
+    lassign $text nick ident host ip chan;  # -- nick and chan can be '0' if manual scan
+    set openports [lrange $text 5 end]
+
     if {$openports eq "NULL"} { return; }
 
     debug 1 "bot:recv:port: insecure host (host: $host ip: $ip openports: $openports)"
 
     if {$chan != 0} {
-        set nick [lindex [split $target !] 0]
-        
+        # -- $target was never set; the nick arrives in its own field
+        set target "$nick!$ident@$host"
+
         set mask1 "*!*@$host"
         set mask2 "*!~*@$host"
         set mask3 "*!$ident@$host"
@@ -3699,17 +3711,20 @@ proc bot:recv:dnsbl {bot cmd text} {
 
     debug 3 "bot:recv:dnsbl: dnsbl data: $data"
             
+    # -- $nuh and $target were never set, so both of these threw; the nick, ident and host arrive
+    # -- in their own fields, so build the mask from them
+    set nuh "$nick!$ident@$host"
+    set target $nuh
     debug 1 "bot:recv:dnsbl: dnsbl match found for $nuh: $response"
     debug 1 "scan: ------------------------------------------------------------------------------------"
-    set nick [lindex [split $target !] 0]
     set mask1 "*!*@$host"
     set mask2 "*!~*@$host"
-    set mask3 "*!$ident$host"
-    
+    set mask3 "*!$ident@$host";  # -- the @ was missing, so this mask never matched anything
+
     # -- don't continue if nick was recently caught by floodnet detection, or otherwise banned
     if {$nick in [get:val data:kicks $chan]} {
         debug 2 "bot:recv:dnsbl: $nick exists in $chan kick list data:kicks($chan), halting."
-        returnl
+        return;
     }
     
     foreach mask "$mask1 $mask2 $mask3" {
@@ -3749,7 +3764,16 @@ proc bot:send:dnsbl {bot cmd text} {
     global arm
     # debug 1 "bot:send:dnsbl: started. cmd: $cmd text: $text"
     set start [clock clicks]
-    lassign $text nick ident host ip chan
+    # -- wire format, from the putbot in the scanner:
+    #      scan:dnsbl <ip> <host> <nick> <ident> <host> <chan>
+    #    this used to lassign it as "nick ident host ip chan", which put the ident in $ip and so
+    #    scored the wrong thing, and dropped the channel entirely.  the host is sent twice; field
+    #    4 is the duplicate.
+    set ip    [lindex $text 0]
+    set host  [lindex $text 1]
+    set nick  [lindex $text 2]
+    set ident [lindex $text 3]
+    set chan  [lindex $text 5]
 
     debug 1 "bot:send:dnsbl: (from: $bot) -- scanning for dnsbl match: $ip (host: $host)"
     # -- get score
@@ -4062,9 +4086,11 @@ proc kickban {nick ident host chan duration reason {id ""}} {
         }
     }
 
-    # -- store the most recently banned mask for this entry ID
+    # -- store the most recently banned mask for this entry ID.  this used to write to a local
+    # -- array named idban, discarded when the proc returned, so the namespace array declared
+    # -- above stayed empty and rem's "lift the ban this entry placed" path never fired.
     if {$id ne ""} {
-        set idban($chan,$id) $mask
+        set data:idban($chan,$id) $mask
     }
 
     if {![info exists data:chanban($chan,$mask)]} {
@@ -4220,7 +4246,11 @@ if {[info commands "debug"] eq ""} {
 }
 
 
-if {[info commands "arm::report"] eq ""} {
+# -- unqualified, like the debug guard above: this block runs inside "namespace eval arm", so the
+# -- qualified name "arm::report" resolved against ::arm, i.e. ::arm::arm::report, which never
+# -- exists.  The guard therefore always fired and this fallback was always defined -- harmless
+# -- only because the real report later in the file replaced it.
+if {[info commands report] eq ""} {
     # -- only create if not already loaded
     proc report {type target string {chan ""} {chanops "1"}} {
         variable scan:full; # -- stores data when channel scan in progress (arrays: chan,<chan> and count,<chan>)
@@ -5687,7 +5717,10 @@ proc arm:cmd:country {0 1 2 3 {4 ""} {5 ""}} {
     lassign [proc:setvars $0 $1 $2 $3 $4 $5] type stype target starget nick uh hand source chan arg 
     
     set cmd "country"
-    
+    # -- every other command proc does this; country did not, so the log:cmdlog call at the end
+    # -- read $user and $uid unset and threw: can't read "user": no such variable
+    lassign [db:get id,user users curnick $nick] uid user
+
     # -- ensure user has required access for command
     if {![userdb:isAllowed $nick $cmd $chan $type]} { return; }
     set log "$chan [string trim $arg]"; set log [string trimright $log " "]
@@ -6678,9 +6711,19 @@ proc arm:cmd:status {0 1 2 3 {4 ""} {5 ""}} {
 }
 
 
+# -- resolve the RBL class (DroneBL/IRCBL "type") for a submission, lookup or removal.
+# -- an explicit numeric class given on the command line wins; otherwise the configured default
+# -- for that list is used.  A non-numeric word is not a class (it is the start of a comment),
+# -- so it falls through to the default.  Returns "" for an unknown list.
+proc rbl:type {list {given ""} {chan ""}} {
+    if {$list ni {dronebl ircbl}} { return "" }
+    if {[regexp -- {^\d+$} $given]} { return $given }
+    return [cfg:get ${list}:type $chan]
+}
+
 # -- command: view
 # views a white or blacklist entry
-# usage: view ?chan? <dronebl|id> ?<host|ip>?
+# usage: view ?chan? <dronebl|id> ?<host|ip>? ?type?
 proc arm:cmd:view {0 1 2 3 {4 ""} {5 ""}} {
     variable cfg    
     variable entries; # -- dict: blacklist and whitelist entries
@@ -6693,9 +6736,10 @@ proc arm:cmd:view {0 1 2 3 {4 ""} {5 ""}} {
     
     # -- deal with the optional channel argument
     set first [lindex $arg 0];
+    set ischan 0
     if {[string index $first 0] eq "#" || [string index $first 0] eq "*"} {
         # -- chan (or global) provided
-        set chan $first; set ids [lindex $arg 1]
+        set ischan 1; set chan $first; set ids [lindex $arg 1]
     } else {
         # -- chan not provided
         set ids [lindex $arg 0];
@@ -6727,23 +6771,26 @@ proc arm:cmd:view {0 1 2 3 {4 ""} {5 ""}} {
         # -- check if libdronebl loaded & user has access
         if {[info command ::dronebl::submit] eq "" || [userdb:get:level $user $chan] < [cfg:get dronebl:lvl $chan]} {
             reply $stype $starget "\002usage:\002 view ?chan? <id>"
-            return; 
-        } else {
-            if {$value eq "" || $method eq ""} {
-                reply $stype $starget "\002usage:\002 view dronebl <host|ip>"
-                return;             
-            }
+            return;
         }
 
-        set loop [split [lindex $arg 1] ,]        
-        set ttype [lindex $arg 2]
+        # -- the value (and the optional class after it) sit one word later when a chan was given
+        set vbase [expr {$ischan ? 2 : 1}]
+        set vals [lindex $arg $vbase]
+        set given [lindex $arg [expr {$vbase + 1}]]
+        if {$vals eq ""} {
+            reply $stype $starget "\002usage:\002 view ?chan? dronebl <host|ip> \[type\]"
+            return;
+        }
+
+        set loop [split $vals ,]
         # -- allow comma delimited
         foreach ip $loop {
-            if {$ip eq "" || (![isValidIP $ip] && {set ip [dns:lookup $ip]} eq "error") || ($method ne "ip" && $method ne "host")} {
-                reply $stype $starget "\002usage:\002 view dronebl <host|ip> \[type\]"
-                continue;       
+            if {$ip eq "" || (![isValidIP $ip] && ![isValidIP [set ip [lindex [dns:lookup $ip] 0]]])} {
+                reply $stype $starget "\002usage:\002 view ?chan? dronebl <host|ip> \[type\]"
+                continue;
             }
-            if {$ttype eq "" || ![regexp -- {^\d+$} $ttype]} { set ttype [cfg:get dronebl:type $chan] }
+            set ttype [rbl:type dronebl $given $chan]
             # -- check if entry even exists
             set result [::dronebl::lookup $ip]  
             debug 2 "arm:cmd:view: dronebl result: $result"
@@ -6822,7 +6869,11 @@ proc add:matchusers {chan method value} {
 
 # -- existing entries of the OTHER list-type whose value overlaps a new $method/$value on $chan
 # -- (a white host that a black host also covers, or vice versa).  Advisory only.
-# -- returns a list of "id (type value)" strings, capped by the caller.
+# -- an entry is only relevant if it can actually act on $chan: the same channel, a global (*)
+# -- entry, or any channel when the new entry is itself global.  This scoping was missing: the
+# -- entry's channel was read into a variable and then never compared, so the note listed
+# -- overlapping entries from every channel the bot knows, without saying which.
+# -- returns a list of "id (type value on chan)" strings, capped by the caller.
 proc add:conflicts {chan method value newtype} {
     set out [list]
     set other [expr {$newtype eq "white" ? "black" : "white"}]
@@ -6830,11 +6881,12 @@ proc add:conflicts {chan method value newtype} {
         dict for {id d} $::arm::entries {
             if {[dict get $d type] ne $other} { continue }
             if {[dict get $d method] ne $method} { continue }
-            set ec [dict get $d cid]
+            set ec [dict get $d chan]
+            if {$ec ne "*" && $chan ne "*" && ![string equal -nocase $ec $chan]} { continue }
             set ev [dict get $d value]
             # -- overlap if either glob covers the other (string match is symmetric enough for a hint)
             if {[string match -nocase $value $ev] || [string match -nocase $ev $value]} {
-                lappend out "$id ($other $ev)"
+                lappend out "$id ($other $ev on $ec)"
             }
         }
     }
@@ -6896,6 +6948,16 @@ proc arm:cmd:add {0 1 2 3 {4 ""} {5 ""}} {
 
     lassign [proc:setvars $0 $1 $2 $3 $4 $5] type stype target starget nick uh hand source chan arg 
 
+    # -- pull a double-quoted value out of the argument before anything parses it, so that a text,
+    # -- regex or rname pattern may contain spaces.  a single space-free placeholder stands in its
+    # -- place, which leaves every word index below unchanged; the real value is restored once the
+    # -- value has been parsed out.  must run before the -unban block, which re-joins on whitespace
+    set qvalue ""; set qarg $arg
+    if {[regexp -indices -- {"([^"]+)"} $arg _qall _qval]} {
+        set qvalue [string range $arg [lindex $_qval 0] [lindex $_qval 1]]
+        set arg [string replace $arg [lindex $_qall 0] [lindex $_qall 1] "\x01VALUE\x01"]
+    }
+
     # -- pull the -unban flag out of the argument before anything parses it, so it cannot end up
     # -- in the value, the action, or the stored reason
     set dounban 0
@@ -6917,9 +6979,12 @@ proc arm:cmd:add {0 1 2 3 {4 ""} {5 ""}} {
         set action [string tolower [lindex $arg 3]]
         set chan [userdb:get:chan $user $chan];
     }
+    # -- put the quoted value back now that the word positions have been read
+    if {$qvalue ne "" && $value eq "\x01VALUE\x01"} { set value $qvalue }
     set cid [db:get id channels chan $chan]
     if {![userdb:isAllowed $nick $cmd $chan $type]} { return; }
-    set log "$chan [string trim $arg]"; set log [string trimright $log " "]
+    # -- log the line as it was typed, not the placeholder-substituted copy
+    set log "$chan [string trim $qarg]"; set log [string trimright $log " "]
 
     set usage 0;
     set method [string tolower $method]
@@ -6971,7 +7036,9 @@ proc arm:cmd:add {0 1 2 3 {4 ""} {5 ""}} {
     } else { set xtra2 " \[reason\]" }
 
     if {[cfg:get ircbl $chan] && $globlevel >= [cfg:get ircbl:lvl $chan]} {
-        set canircrbl 1; set canrbl 1; append xtra1 "|ircbl"; set xtra2 " \[reason|comment\]"
+        # -- this used to assign to a misspelled name, so canircbl stayed 0: the usage text was
+        # -- wrong and nothing could tell whether the user had IRCBL access
+        set canircbl 1; set canrbl 1; append xtra1 "|ircbl"; set xtra2 " \[reason|comment\]"
     } else { set xtra2 " \[reason\]" }
 
     set syntax "\002usage:\002 add ?chan? <white|black${xtra1}> <user|host|rname|regex|text|country|asn|chan|last> <value1,value2..> <accept|voice|op|ban> ?joins:secs:hold? $xtra2"
@@ -7002,17 +7069,30 @@ proc arm:cmd:add {0 1 2 3 {4 ""} {5 ""}} {
         }
         # --- END OF NEW CHECK ---
 
+        # -- candronebl/canircbl carry the dronebl:lvl / ircbl:lvl check.  Nothing read them here,
+        # -- so any user allowed to run `add` could submit with the bot's DroneBL RPC key.
+        if {($list eq "dronebl" && !$candronebl) || ($list eq "ircbl" && !$canircbl)} {
+            reply $stype $starget "\002error:\002 you do not have access to $list submissions."
+            return;
+        }
+
         if {$value eq "" || $method eq ""} {
             if {$canrbl} {
-                reply $stype $starget "\002usage:\002 add ?chan? $list <host|ip|last> <value1,value2..> \[comment\]"
-                return;  
+                reply $stype $starget "\002usage:\002 add ?chan? $list <host|ip|last> <value1,value2..> \[type\] \[comment\]"
+                return;
             } else {
                 reply $stype $starget $syntax
                 return;
             }
         }
 
-        set comment [arg:tail $arg 3]
+        # -- an optional numeric class may follow the value, overriding cfg($list:type) for this
+        # -- submission only.  Anything non-numeric there is the start of the comment, as before.
+        # -- the index shifts by one when the optional chan argument was given.
+        set rbln [expr {$ischan ? 4 : 3}]
+        set given [arg:word $arg $rbln]
+        if {[regexp -- {^\d+$} $given]} { incr rbln } else { set given "" }
+        set comment [arg:tail $arg $rbln]
 
         if {$method eq "last"} {
             if {![info exists data:lasthosts($chan)]} { reply $type $target "error: no hosts in memory."; return; }
@@ -7022,23 +7102,23 @@ proc arm:cmd:add {0 1 2 3 {4 ""} {5 ""}} {
             set loop [split $value ,]
         }
         foreach ip $loop {
-            if {$ip eq "" || (![isValidIP $ip] && {set ip [dns:lookup $ip]} eq "error") || ($method ne "ip" && $method ne "host")} {
-                reply $stype $starget "\002usage:\002 add $list <host|ip|last> <value1,value2..> \[comment\]"
-                continue;       
+            if {$ip eq "" || (![isValidIP $ip] && ![isValidIP [set ip [lindex [dns:lookup $ip] 0]]]) || ($method ne "ip" && $method ne "host")} {
+                reply $stype $starget "\002usage:\002 add $list <host|ip|last> <value1,value2..> \[type\] \[comment\]"
+                continue;
             }
 
             if {$list eq "dronebl"} {
-                set ttype [cfg:get dronebl:type $chan];
+                set ttype [rbl:type dronebl $given $chan]
                 if {[::dronebl::submit "$ttype $ip"]} {
                     debug 1 "arm:cmd:add: dronebl submit successful (ip: $ip, type: $ttype)"
-                    reply $type $target "DroneBL submit successful (\002ip:\002 $ip)"
+                    reply $type $target "DroneBL submit successful (\002ip:\002 $ip -- \002type:\002 $ttype)"
                 } else {
                     set error_msg [::dronebl::lasterror]
                     debug 1 "arm:cmd:add: dronebl submit failed (ip: $ip response: $error_msg)"
                     reply $type $target "DroneBL submit failed (\002ip:\002 $ip): $error_msg"
                 }
             } elseif {$list eq "ircbl"} {
-                set ttype [cfg:get ircbl:type $chan];
+                set ttype [rbl:type ircbl $given $chan]
                 set result [lindex [ircbl:query add $ip $ttype $comment] 1]
                 reply $type $target $result
                 continue;
@@ -7389,7 +7469,9 @@ proc arm:cmd:rem {0 1 2 3 {4 ""} {5 ""}} {
                 set mask ""; set bantype ""
                 if {[info exists data:idban($chan,$id)]} {
                     set bantype " host"
-                    set mask $idban($chan,$id); # -- banmask of user last banned with this ID
+                    # -- banmask of the user last banned with this ID.  the array name contains a
+                    # -- colon, so it is read with [set ...] rather than $data:idban(...)
+                    set mask [set data:idban($chan,$id)]
                 } elseif {$method eq "host"} {
                     set bantype " host"
                     if {[regexp -- {\*} $value]} { set mask $value } else { set mask "*!*@$value" }
@@ -7404,6 +7486,9 @@ proc arm:cmd:rem {0 1 2 3 {4 ""} {5 ""}} {
                     mode:unban $chan "$mask"
                 }
             }
+            # -- the entry is gone, so its remembered banmask is dead weight: nothing else reads
+            # -- data:idban for a removed id, and it would otherwise accumulate forever
+            catch {unset data:idban($chan,$id)}
     
             debug 1 "arm:cmd:rem: removed $list $method entry: $value -- action: $action -- reason: $reason"
             
@@ -7431,8 +7516,10 @@ proc arm:cmd:rem {0 1 2 3 {4 ""} {5 ""}} {
     } elseif {$ids eq "dronebl" || $ids eq "ircbl"} {
         set nodronebl 0; set noircbl 0;
         if {[info command ::dronebl::submit] eq "" || [userdb:get:level $user $chan] < [cfg:get dronebl:lvl $chan]} {
-            # -- DroneBL not loaded, or no access
-            set norbl 1
+            # -- DroneBL not loaded, or no access.  this used to set a variable nothing read
+            # -- (norbl), leaving nodronebl at 0, so the command fell through and called
+            # -- ::dronebl::lookup on a namespace that does not exist.
+            set nodronebl 1
         } else { append xtra "|dronebl" }
         
         if {![cfg:get ircbl $chan] || $globlevel < [cfg:get ircbl:lvl $chan]} {
@@ -7444,7 +7531,13 @@ proc arm:cmd:rem {0 1 2 3 {4 ""} {5 ""}} {
             reply $stype $starget "\002usage:\002 rem ?chan? <id>"
             return;
         }
-        
+
+        # -- having access to one list is not access to the other
+        if {($ids eq "dronebl" && $nodronebl) || ($ids eq "ircbl" && $noircbl)} {
+            reply $stype $starget "\002error:\002 $ids removals are not available (not loaded, not enabled, or insufficient access)."
+            return;
+        }
+
         if {$value eq ""} {
             reply $stype $starget "\002usage:\002 rem $ids <host|ip|las$xtra> <value1,value2..> \[type\]"
             return;             
@@ -7461,14 +7554,11 @@ proc arm:cmd:rem {0 1 2 3 {4 ""} {5 ""}} {
         
         # -- allow comma delimited
         foreach ip $loop {
-            if {$ip eq "" || (![isValidIP $ip] && {set ip [dns:lookup $ip]} eq "error") || ($method ne "ip" && $method ne "host")} {
+            if {$ip eq "" || (![isValidIP $ip] && ![isValidIP [set ip [lindex [dns:lookup $ip] 0]]]) || ($method ne "ip" && $method ne "host")} {
                 reply $stype $starget "\002usage:\002 rem $ids <value1,value2..> \[type\]"
-                continue;       
+                continue;
             }
-            if {$ttype eq "" || ![regexp -- {^\d+$} $ttype]} {
-                if {$ids eq "dronebl"} { set ttype [cfg:get dronebl:type $chan] } \
-                elseif {$ids eq "ircbl"} { set ttype [cfg:get ircbl:type $chan] }
-            }
+            set ttype [rbl:type $ids $ttype $chan]
 
             if {$ids eq "dronebl"} {
                 # -- check if entry exists
@@ -7588,14 +7678,11 @@ proc arm:cmd:mod {0 1 2 3 {4 ""} {5 ""}} {
         set method [dict get $entries $id method]
         set value [dict get $entries $id value]
         set flags [dict get $entries $id flags]
-        set limit [dict get $entries $id limit]
-        set action [dict get $entries $id action]
-        set hitnum [dict get $entries $id hits]
-        set depends [dict get $entries $id depends] 
-        set reason [dict get $entries $id reason]
-        set action [list:action $id]; # -- convert to action string
-        set reason [dict get $entries $id depends]
-                    
+        # -- limit, action, hits, depends and reason used to be fetched here and never read.  the
+        # -- last two lines also set reason from the entry's reason and then immediately replaced
+        # -- it with the entry's depends, so anything later added that read $reason would have
+        # -- silently got the dependency list instead.  Each value is fetched where it is used.
+
         if {$ltype eq "white"} { set list "whitelist" } else { set list "blacklist" }
         
         debug 4 "\002cmd:mod:\002 chan: $tchan -- id: $id -- list: $ltype -- method: $method -- value: $value -- param: $param -- setval: $setval"
@@ -7765,7 +7852,7 @@ proc arm:cmd:showlog {0 1 2 3 {4 ""} {5 ""}} {
     
     if {$arg eq ""} { reply $type $target "usage: showlog ?chan? \[-cmd <cmd>\] \[-days n\] \[-user <user>\] \[-max n\] \[-last n\]"; return; }
     
-    set flag_cmd false; set flag_days false; set flag_user false; set flag_max false;
+    set flag_cmd false; set flag_days false; set flag_user false;
     set usage false; set where false;
     set query "SELECT timestamp, user, user_id, command, params, bywho, target, target_xuser, wait FROM cmdlog"
     if {[string index [lindex $arg 0] 0] eq "#"} {
@@ -7802,7 +7889,9 @@ proc arm:cmd:showlog {0 1 2 3 {4 ""} {5 ""}} {
         } elseif {$i eq "-max" || $i eq "-last"} {
             set max [lindex $text [expr $c + 1]]
             if {$max eq "0" || ![string is digit $max]} { reply $type $target "invalid max (1-5)."; return; }
-            if {[string index $cmd 0] eq "-" } { set usage true; } else { set flag_max true; }
+            # -- unlike -cmd/-days/-user, -max needs no bookkeeping flag: $max is read directly
+            # -- where the results are printed, and the flag this used to set was never read.
+            if {[string index $cmd 0] eq "-" } { set usage true; }
             if {$max > 5} { reply $type $target "maximum of 5 results."; return; }
         }
         incr c
@@ -7875,7 +7964,11 @@ proc arm:cmd:note {0 1 2 3 {4 ""} {5 ""}} {
     if {![cfg:get note $chan]} { reply $type $target "notes disabled by administrator."; return; }; # -- exit if notes not enabled
     if {![userdb:isAllowed $nick $cmd $chan $type]} { return; }
     lassign [db:get id,user users curnick $nick] uid user
-    set level [db:get level levels uid $uid cid=1]; # -- get global access
+    # -- the cid filter used to be written as a single word with an equals sign, so it landed in
+    # -- db:get's source2 with value2 empty; db:get only adds its AND clause when both are set,
+    # -- so the clause was dropped and this returned the level from whichever levels row came
+    # -- back first, for any channel.  It must be two words: the column, then the value.
+    set level [db:get level levels uid $uid cid 1]; # -- get global access
     
     # -- end default proc template
     set text $arg
@@ -9746,7 +9839,7 @@ proc raw:endofwho {server cmd text} {
                         unset scan:list(who,$lchan)
                     } else {
                         # -- wholist is emtpy
-                        if {[info exists scan:list(nicks,$lchan)]} { debug 4 "\002endofwho:\002 4 - scan:list(who,$lchan) is empty!\002 clearing scan:list(nicks,$lchan)"; unset scan:list(nicks,$lchan) }
+                        if {[info exists scan:list(nicks,$lchan)]} { debug 4 "\002endofwho:\002 4 - scan:list(who,$lchan) is empty! clearing scan:list(nicks,$lchan)"; unset scan:list(nicks,$lchan) }
                     }
                     
                     if {$remove} {
@@ -10171,7 +10264,10 @@ proc mode:rem:b {nick uhost hand chan mode target} {
             set tchan [get:val list:chan $id]
             if {$tchan eq "*"} {
                 # -- if the entry is global, we need to check the user has global access to remove
-                set globlevel [lindex [db:get level levels uid $uid cid 0] 0]; # -- select level from levels where uid=$uid and cid=0
+                # -- global access lives on cid 1, not cid 0: with cid 0 this matched no row, and
+                # -- an empty $globlevel compares as less than any level (expr {"" < 500} is 1),
+                # -- so the guard below always took 'continue' and a global entry was never removed
+                set globlevel [lindex [db:get level levels uid $uid cid 1] 0]; # -- select level from levels where uid=$uid and cid=1
                 if {$globlevel < $userdb(cmd,rem,pub)} {
                     continue;
                 }
@@ -10282,12 +10378,10 @@ proc kicklock:rem {chan tmodes} {
 }
 
 # -- CTCP VERSION
-proc ctcp:version {nick uhost hand dest keyword text} {
-    putlog "ctcp:version: nick: $nick -- uhost: $uhost -- hand: $hand -- dest: $dest -- keyword: $keyword -- text: $text"
-    if {[string toupper $keyword] eq "VERSION"} { 
-        putquick "NOTICE @[arm::cfg:get chan:report] :Armour: received \002CTCP VERSION\002 from $nick!$uhost"
-    }
-}
+# -- a second, earlier definition of ctcp:version stood here.  It was dead: the one further down
+# -- this file is defined later and so replaced it at load, and unlike this one that version
+# -- actually answers the client.  Two definitions of the same proc is a trap if the file is ever
+# -- reordered, so the dead copy is removed rather than left in place.
 
 # -- AUTOTOPIC: raw: topic
 proc raw:topic {server cmd arg} {
@@ -11834,7 +11928,7 @@ proc check:floodnet {nick uhost hand chan {xuser ""} {rname ""}} {
 
         set clength [llength $types]
 
-        putlog "\002types:\002 $types"
+        debug 4 "\002check:floodnet:\002 types: $types"
                 
         foreach type $types {
             switch -- $type {
@@ -11847,7 +11941,7 @@ proc check:floodnet {nick uhost hand chan {xuser ""} {rname ""}} {
                 r   { set array "adapt:r"; set exp $rregex     }
             }
 
-            putlog "\002looping type:\002 $type array: $array exp: [join $exp]"
+            debug 4 "\002check:floodnet:\002 looping type: $type array: $array exp: [join $exp]"
             
             # -- get longtype string from ltypes array
             set ltype [get:val adapt:ltypes $type]
@@ -11877,7 +11971,7 @@ proc check:floodnet {nick uhost hand chan {xuser ""} {rname ""}} {
                         set count [subst $value($chan,$exp)]
                         debug 4 "check:floodnet: count: $count -- required joins: $joins"
                     } else {
-                        putlog "check:floodnet: \002skipping adaptive match count increase\002 chan: $chan -- nick: $snick -- exp: $exp -- current count: $count"
+                        debug 4 "check:floodnet: \002skipping adaptive match count increase\002 chan: $chan -- nick: $snick -- exp: $exp -- current count: $count"
                     }
 
                     if {$count >= $joins} {
@@ -12015,7 +12109,7 @@ proc check:floodnet {nick uhost hand chan {xuser ""} {rname ""}} {
 
         # -- avoid double matching if called from WHO and ID was already matched
         if {$id in [get:val flud:nickcount $chan,$snick] && $whoscan} { 
-            putlog "check:floodnet: \002skipping cumulative entry:\002 chan: $chan -- nick: $snick -- id: $id -- \002nickcount: [get:val flud:nickcount $chan,$snick]\002"
+            debug 4 "check:floodnet: \002skipping cumulative entry:\002 chan: $chan -- nick: $snick -- id: $id -- \002nickcount: [get:val flud:nickcount $chan,$snick]\002"
             continue; 
         }
         
@@ -12142,7 +12236,7 @@ proc check:floodnet {nick uhost hand chan {xuser ""} {rname ""}} {
                                 
                                 set mask "*!*@$host"
                                 # -- track kick reason
-                                putlog "\002check:floodnet: setting kreason($chan,$nick) to $reason\002"
+                                debug 4 "\002check:floodnet:\002 setting kreason($chan,$nick) to $reason"
                                 set kreason($chan,$nick) $reason
                                 # -- add mask to ban queue if doesn't exist
                                 if {$mask ni $blist} { lappend blist $mask }
@@ -12571,7 +12665,9 @@ namespace eval arm {
 bind msg - login arm::userdb:msg:login
 bind msg - logout arm::userdb:msg:logout
 bind msg - newpass arm::userdb:msg:newpass
-bind msg - whois arm::userdb:msg:whois
+# -- the msg bind for whois was removed: it named a proc that does not exist, so /msg <bot> whois
+# -- raised invalid command name until binds:sweep unbound it, then did nothing at all.  whois is
+# -- an alias of info (userdb:cmd:whois) and now reaches it through the addcmd dispatcher instead.
 bind msg - inituser arm::userdb:msg:inituser
 
 bind join - * { arm::coroexec arm::userdb:join    }
@@ -14131,7 +14227,7 @@ proc userdb:cmd:register {0 1 2 3 {4 ""}  {5 ""}} {
     if {$xuser ne ""} {
         reply $type $target "registered user $tuser (\002uid:\002 $userid \002account:\002 $xuser)"
     } else {
-        reply $type $target "registered user $tuser. check /notice for temporary password \002(\002uid:\002 $userid\002)\002"
+        reply $type $target "registered user $tuser. check /notice for temporary password (\002uid:\002 $userid)"
         reply notc $target "Your temporary password is '$newpass'. Please login with \002/msg $botnick login $tuser $newpass\002, then change it using \002/msg $botnick newpass <newpassword>\002"
     }
 
@@ -14280,9 +14376,9 @@ proc userdb:cmd:newuser {0 1 2 3 {4 ""}  {5 ""}} {
     debug 1 "userdb:cmd:newuser: created user: $trguser (id: $userid -- xuser: $trgxuser -- level: $globlvl)"
     
     if {$trgxuser ne ""} {
-        reply $type $target "created user $trguser \002(uid:\002 $userid -- \002account:\002 $trgxuser -- \002global level:\002 $globlvl)\002"
+        reply $type $target "created user $trguser (\002uid:\002 $userid -- \002account:\002 $trgxuser -- \002global level:\002 $globlvl)"
     } else {
-        reply $type $target "created user $trguser \002(uid:\002 $userid -- \002global level:\002 $globlvl)\002 -- temporary password sent via /notice."
+        reply $type $target "created user $trguser (\002uid:\002 $userid -- \002global level:\002 $globlvl) -- temporary password sent via /notice."
         reply notc $nick "\002note:\002 temporary password for user \002$trguser\002 is: $genpass"
     }
     
@@ -14356,7 +14452,7 @@ proc userdb:cmd:deluser {0 1 2 3 {4 ""}  {5 ""}} {
 
     userdb:deluser $tuser $tuid; # -- delete the actual user
 
-    reply $type $target "done. user \002$tuser\002 has been eradicated \002(uid:\002 $tuid)\002"
+    reply $type $target "done. user \002$tuser\002 has been eradicated (\002uid:\002 $tuid)"
     
     # -- create log entry for command use
     log:cmdlog BOT * 1 $user $uid [string toupper $cmd] [string trim $arg] $source "" "" ""
@@ -14827,10 +14923,15 @@ proc userdb:cmd:moduser {0 1 2 3 {4 ""}  {5 ""}} {
         package require json
         package require http
         # list timezones: http://worldtimeapi.org/api/timezones
-        if {[catch "set tok [http::geturl http://worldtimeapi.org/api/timezones]" error]} {
+        # -- the catch script must be BRACED: with "..." the [http::geturl] is substituted
+        # -- before catch is even invoked, so the error escaped uncaught.  -timeout stops a
+        # -- dead API from blocking the whole bot, and $tok is defined first so the failure
+        # -- path below cannot read it unset.
+        set tok ""
+        if {[catch {set tok [http::geturl http://worldtimeapi.org/api/timezones -timeout 5000]} error]} {
             debug 0 "\002userdb:cmd:moduser:\002 HTTP error: $error"
             reply $type $target "\002error:\002 $error"
-            http::cleanup $tok
+            if {$tok ne ""} { http::cleanup $tok }
             return;
         }
         set json [http::data $tok]
@@ -15006,10 +15107,12 @@ proc userdb:cmd:set {0 1 2 3 {4 ""}  {5 ""}} {
         package require json
         package require http
         # list timezones: http://worldtimeapi.org/api/timezones
-        if {[catch "set tok [http::geturl http://worldtimeapi.org/api/timezones]" error]} {
+        # -- braced catch, timeout, and $tok defined first: see userdb:cmd:moduser above
+        set tok ""
+        if {[catch {set tok [http::geturl http://worldtimeapi.org/api/timezones -timeout 5000]} error]} {
             debug 0 "\002userdb:cmd:set:\002 HTTP error: $error"
             reply $type $target "\002error:\002 $error"
-            http::cleanup $tok
+            if {$tok ne ""} { http::cleanup $tok }
             return;
         }
         set json [http::data $tok]
@@ -15298,7 +15401,9 @@ proc userdb:get:level {user {chan ""}} {
         # -- userid
         set uid $user
     } else {
-        set dbuser [string tolower [db:escape $user]]
+        # -- escape outermost: identical output either way (db:escape only doubles quotes, which
+        # -- string tolower does not touch), and it keeps tests/sql.test's ratchet able to see it
+        set dbuser [db:escape [string tolower $user]]
         set uid [lindex [db:query "SELECT id FROM users WHERE lower(user)='$dbuser'"] 0]
         if {$uid eq ""} { return 0; }
     }
@@ -16126,35 +16231,12 @@ proc userdb:isIgnored {nick cid} {
     return 0; # -- fallback
 }
 
-# -- return the channel to use, when not specified in a msg/dcc command
-proc userdb:userchan {$user} {
-    variable cfg
-    db:connect
-    set dbuser [db:escape [string tolower $user]]
-    set uid [lindex [db:query "SELECT id FROM users WHERE lower(user)='$dbuser'"] 0]
-    
-    # -- return detaulf it the user is invalid
-    if {$uid eq ""} { db:close; return [cfg:get chan:def *]; }
-    
-    # -- get their channels
-    set rows [db:query "SELECT cid,level FROM channels WHERE uid='$uid'"]
-    set count 0; set highest(chan) ""; set highest(last) 0
-    set global(is) 0; set global(level) 0;
-    foreach row $rows {
-        incr count
-        lassign $row cid level
-        if {$cid eq 1} { set global(is) 1; set global(level) $level }
-        set chan [lindex [db:query "SELECT chan FROM channels WHERE id='$cid'"] 0]
-        # -- track the [non-global] channel where the user has the highest access
-        if {$level > $highest(last) && $cid != 1} { set highest(chan) $chan }
-    }
-    
-    # -- if there's only one chan they have access to, just use the default
-    if {$count eq 1} { db:close; return [cfg:get chan:def *] }
-    
-    # -- otherwise (they have access to multiple chans), return the one with highest level
-    return $highest(chan);
-}
+# -- userdb:userchan stood here: an unused second attempt at "which channel did they mean?", with
+# -- no callers anywhere.  userdb:get:chan is the live one.  It could never have run: its formal
+# -- parameter was written {$user}, with a literal dollar sign, so the body read an undefined
+# -- variable; it selected cid and level FROM channels, where neither column exists (they are in
+# -- levels) and db:query does not catch the resulting "no such column" error; and one return path
+# -- skipped db:close.  Removed rather than fixed, since nothing wants it.
 
 
 
@@ -16453,10 +16535,12 @@ proc userdb:cmd:time {0 1 2 3 {4 ""}  {5 ""}} {
     package require http
     # list timezones: http://worldtimeapi.org/api/timezones
     # output data for timezone: http://worldtimeapi.org/api/timezone/Australia/Sydney
-    if {[catch "set tok [http::geturl http://worldtimeapi.org/api/timezone/$tz]" error]} {
+    # -- braced catch, timeout, and $tok defined first: see userdb:cmd:moduser above
+    set tok ""
+    if {[catch {set tok [http::geturl http://worldtimeapi.org/api/timezone/$tz -timeout 5000]} error]} {
         debug 0 "\002userdb:cmd:time:\002 HTTP error: $error"
         reply $type $target "\002error:\002 $error"
-        http::cleanup $tok
+        if {$tok ne ""} { http::cleanup $tok }
         return;
     }
 
@@ -18624,6 +18708,19 @@ proc ctcp:version {nick uhost hand dest keyword args} {
     return 1;
 }
 
+# -- eggdrop's built-in CTCP TIME handler is unbound above and "bind ctcp - TIME arm::ctcp:time"
+# -- put this one in its place -- except it was never written, so a CTCP TIME raised
+# -- invalid command name "arm::ctcp:time" until binds:sweep removed the bind, after which the
+# -- bot simply did not answer.  Mirrors ctcp:version.
+proc ctcp:time {nick uhost hand dest keyword args} {
+    putquick "NOTICE $nick :\001TIME [clock format [clock seconds] -format {%a %b %d %H:%M:%S %Y %Z}]\001"
+    set reportchan [cfg:get chan:report]
+    if {$reportchan ne ""} {
+        putquick "NOTICE @$reportchan :Armour: \002CTCP TIME\002 from $nick!$uhost"
+    }
+    return 1;
+}
+
 # -- sending join data to external scripts for integration
 proc integrate {nick uhost hand chan extra} {
 
@@ -19944,7 +20041,7 @@ proc update:install {update {local 0}} {
     }
     
     set runtime [expr [unixtime] - $start]
-    debug 0 "\002update:install:\002 script \002installation complete\002 (\002runtime:\002 $runtime secs\002)"
+    debug 0 "\002update:install:\002 script \002installation complete\002 (\002runtime:\002 $runtime secs)"
     if {$debug} { set text "tested" } else { set text "complete" }
 
     # -- form the note
@@ -20297,25 +20394,25 @@ proc update:config {sampleconf newconf ghdata} {
 
     # - count of settings
     if {$new eq 1} { set settext "setting" } else { set settext "settings" }
-    if {$new ne 0} { debug 0 "\002update:config:\002 \002$new\002 new config $settext: [join $newsettings]\002" }
+    if {$new ne 0} { debug 0 "\002update:config:\002 \002$new\002 new config $settext: [join $newsettings]" }
 
     # -- count of ports
     if {$existportcount eq 1} { set existporttext "port" } else { set existporttext "ports" }
-    if {$existportcount ne 0} { debug 0 "\002update:config:\002 \002$existportcount\002 existing $existporttext: [join $existports]\002" }
+    if {$existportcount ne 0} { debug 0 "\002update:config:\002 \002$existportcount\002 existing $existporttext: [join $existports]" }
     if {$newportcount eq 1} { set newporttext "port" } else { set newporttext "ports" }
-    if {$newportcount ne 0} { debug 0 "\002update:config:\002 \002$newportcount\002 new $newporttext: [join $newports]\002" }
+    if {$newportcount ne 0} { debug 0 "\002update:config:\002 \002$newportcount\002 new $newporttext: [join $newports]" }
 
     # -- count of RLBLs
     if {$existrblcount eq 1} { set existrbltext "RBL" } else { set existrbltext "RBLs" }
-    if {$existrblcount ne 0} { debug 0 "\002update:config:\002 \002$new\002 existing $existrbltext: [join $existrbls]\002" }
+    if {$existrblcount ne 0} { debug 0 "\002update:config:\002 \002$existrblcount\002 existing $existrbltext: [join $existrbls]" }
     if {$newrblcount eq 1} { set newrbltext "RBL" } else { set newrbltext "RBLs" }
-    if {$newrblcount ne 0} { debug 0 "\002update:config:\002 \002$newrblcount\002 new $existrbltext: [join $newrbls]\002" }
+    if {$newrblcount ne 0} { debug 0 "\002update:config:\002 \002$newrblcount\002 new $newrbltext: [join $newrbls]" }
 
     # -- count  of plugins
     if {$existplugincount eq 1} { set existplugintext "plugin" } else { set existplugintext "plugins" }
-    if {$existplugincount ne 0} { debug 0 "\002update:config:\002 \002$existplugincount\002 existing $existplugintext: [join $existplugins]\002" }
+    if {$existplugincount ne 0} { debug 0 "\002update:config:\002 \002$existplugincount\002 existing $existplugintext: [join $existplugins]" }
     if {$newplugincount eq 1} { set newplugintext "plugin" } else { set newplugintext "plugins" }
-    if {$newplugincount ne 0} { debug 0 "\002update:config:\002 \002$newplugincount\002 new $newplugintext: [join $newplugins]\002" }
+    if {$newplugincount ne 0} { debug 0 "\002update:config:\002 \002$newplugincount\002 new $newplugintext: [join $newplugins]" }
 
     # -- return the results
     dict set merge new $new
@@ -20742,8 +20839,14 @@ if {[info commands humour:cmd] eq ""} {
 }
 
 # -- disable commands if `weather` plugin not loaded
-if {[info commands arm:cmd:weather] eq ""} {
+# -- this used to test arm:cmd:weather, which does not exist and never did: the plugin defines
+# -- weather:cmd:weather (prefix "weather", as its own addcmd lines declare).  So the guard was
+# -- always true and addcmd(weather) was unset on every start, loaded or not -- while addcmd(w),
+# -- which the plugin registers alongside it, was left in place.  Hence `w` worked and `weather`
+# -- did not.  Both are stripped together now, and only when the plugin really is absent.
+if {[info commands weather:cmd:weather] eq ""} {
     if {[info exists addcmd(weather)]} { unset addcmd(weather) }
+    if {[info exists addcmd(w)]} { unset addcmd(w) }
 }
 
 # -- disable commands if `seen` plugin not loaded

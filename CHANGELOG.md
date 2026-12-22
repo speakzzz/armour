@@ -5,13 +5,332 @@ see the **Security** headings and upgrade promptly.
 
 Every change ships with a `tcltest` suite under `tests/` (run `./tests/run.sh`).
 The suites load the real procedures out of `armour.tcl`, so they fail if the
-code regresses. 230 tests across 24 suites at time of writing.
+code regresses. 352 tests across 31 suites at time of writing.
 
 Releases are listed newest first.
 
 ---
 
 ## Unreleased
+
+Further static checks: `cfg:get` names against the settings actually defined,
+procedure call sites against their signatures, `bind` targets against defined
+procedures, registered commands against the help files, and HTTP call sites for
+guards, timeouts and token release.
+
+### Fixed
+
+- **Three HTTP calls were never guarded, despite appearing to be.** The timezone
+  lookups in `moduser`, `set` and `time` were written
+  `if {[catch "set tok [http::geturl …]" error]}` with a *double-quoted* catch
+  script. Tcl substitutes `[...]` inside `"..."` while evaluating `catch`'s own
+  arguments, so `http::geturl` ran before `catch` was invoked and the error
+  escaped uncaught. Each also had no timeout, and each error branch called
+  `http::cleanup` on a `$tok` that may never have been assigned — the same fault
+  fixed at ten other sites in revision 2026092600, which this form hid from that
+  pass. All three are now braced, timed, and clean up only a token that exists.
+  No other quoted `catch` in the tree contains a substitution.
+
+- **Fourteen synchronous HTTP calls had no timeout.** eggdrop is
+  single-threaded, so one of these blocks the whole bot — every channel, every
+  command — until the OS abandons the connection. Tcl's default is `-timeout 0`,
+  meaning wait forever, and nothing sets a global default: `http::config` is only
+  ever called with `-useragent`. 18 of the 32 call sites already passed
+  `-timeout`, so these were stragglers rather than a decision. `weathergov` was
+  the worst case, with four chained requests in one command.
+
+- **`packages/libdronebl.tcl` never called `http::cleanup`** — two `geturl`
+  calls, zero cleanups — so every DroneBL submit and lookup leaked the token and
+  its socket for the life of the process. `talk` now also reports a request that
+  did not complete rather than returning an empty body its caller would surface
+  as "unknown response", and `classes` stops reading the response body a second
+  time after unregistering the handler.
+
+- `plugins/push.tcl` was missing `set tok ""` before its guarded `geturl` — one
+  line of the 2026092600 HTTP fixes that never reached the repository, which
+  `tests/http.test` had been failing on.
+
+- `help/rem.help` had mixed CRLF and bare LF endings, left from a fuzzed hunk.
+  Normalised to CRLF, matching `help/add.help`.
+
+- **`eggdrop.conf.sample` made every formatted timestamp wrong.** It built
+  `set env(TZ) "$timezone$offset"` from `timezone "UTC"` and `offset "+5"`, and
+  `env(TZ)` is what Tcl's `clock format` reads — so it decides the times Armour
+  prints in `showlog`, `note`, and anywhere else it formats a stored timestamp.
+  POSIX TZ offsets are inverted from the intuitive reading: `UTC+5` means five
+  hours *west* of UTC, so 17:14 UTC formatted as 12:14. A fixed numeric offset
+  also carries no daylight-saving rule, so for half the year everything is an
+  hour out — which is why `showlog` could report 12:14 for a command run at
+  13:14. The sample now sets `offset "0"` and `env(TZ) "UTC"` so the three
+  settings agree, with a comment explaining the sign inversion and naming IANA
+  zones to use instead. **Your own eggdrop conf needs the same change by hand.**
+
+- **`install.sh`:** `ARMOUR_LAODED` was a typo for `ARMOUR_LOADED`, so
+  `add_bot`'s reset never applied and the "is Armour loaded" state could go
+  stale; `deploy_from_file` took `$@` unquoted, re-splitting any path containing
+  a space; nine bare `cd` calls could leave the script running in the wrong
+  directory after a failure, with later steps writing there; `ask_yes` used
+  `return true`, which bash rejects with "numeric argument required" and a
+  return of 2, so both branches reported failure (no callers today, so latent);
+  and a local `extra` was set and never read. shellcheck now reports nothing at
+  warning level.
+
+- `deploy`'s `armSettings` includes `web`, which neither `.ini` sample
+  documented, so `deploy` wrote a `web=` line nothing described.
+
+- `randfile` was defined unguarded in both `openai.tcl` and `summarise.tcl`, so
+  whichever plugin loaded second silently replaced the other's copy. Harmless,
+  since the bodies are equivalent, but `ask:jsonesc` beside it is guarded and
+  this now matches. Every duplicate definition in the tree now has at most one
+  unguarded copy.
+
+- `update:config`'s summary printed the wrong variables on two lines: one tested
+  `$existrblcount` and printed `$new`, the other labelled a new count with
+  `$existrbltext`.
+
+- **`mode:rem:b` looked up global access on the wrong channel.** It read
+  `db:get level levels uid $uid cid 0`, while all eleven other global-level
+  lookups in the file use `cid 1`. `cid 0` is not a channel, so the query
+  matched no row and `$globlevel` came back empty — and `expr {"" < 500}` is 1
+  in Tcl, not an error — so the guard below always took `continue`. The effect:
+  when a ban placed by a **global** (`*`) blacklist entry was lifted, the
+  automatic removal of that entry never happened. Failed closed and silently,
+  so `(auto)` global entries accumulated.
+
+- **`note` read the level for an arbitrary channel.** `arm:cmd:note` passed its
+  cid filter as a single equals-joined word, which lands in `db:get`'s `source2`
+  with `value2` empty — and `db:get` adds its `AND` clause only when both are
+  set. The clause was dropped, so the query returned the level from whichever
+  `levels` row SQLite handed back first, for any channel. That value gates
+  `note:glob` in three places.
+
+- **Two binds named procedures that do not exist.** `bind msg - whois
+  arm::userdb:msg:whois` had no such proc — the five real `userdb:msg:*`
+  handlers all exist, this one never did — so `/msg <bot> whois` raised
+  `invalid command name` until `binds:sweep` unbound it, then did nothing at
+  all. `whois` is an alias of `info` and `userdb:cmd:whois` already exists for
+  exactly that, so the dead bind is gone and `whois` is registered alongside
+  `info`, reaching the same handler through the normal dispatcher.
+  `help/whois.help` had been describing a command that could not run.
+  `bind ctcp - TIME arm::ctcp:time` was the same: the block above it unbinds
+  eggdrop's own CTCP TIME handler and the comment says "rebind VERSION & TIME",
+  but only `ctcp:version` was ever written. `ctcp:time` is now implemented,
+  mirroring `ctcp:version`.
+
+- **`ctcp:version` was defined twice.** The copy at line 10393 only logged and
+  notified; the one further down actually answers the client, and being later in
+  the file it replaced the first at load. So the first was dead — and the worse
+  of the two — but two definitions of one procedure is a trap the moment the
+  file is reordered. Removed.
+
+- **`userdb:userchan` was dead code that could never have run.** No callers
+  anywhere; `userdb:get:chan` (39 callers) is the live "which channel did they
+  mean?". In 25 lines it had three faults: its formal parameter was written
+  `{$user}`, with a literal dollar sign, so the body read an undefined variable;
+  it selected `cid,level FROM channels`, where none of `cid`, `level` or `uid`
+  exist (they are in `levels`) and `db:query` does not catch the resulting
+  "no such column" error; and one `return` path skipped `db:close`. Removed
+  rather than fixed, since nothing wants it.
+
+- **The `weather` command could never load.** Its plugin-dependency guard read
+  `if {[info commands arm:cmd:weather] eq ""}`, and `arm:cmd:weather` exists
+  nowhere — `plugins/weather.tcl` defines `weather:cmd:weather` and registers it
+  under prefix `weather`. The guard was therefore always true and
+  `addcmd(weather)` was unset on every start, plugin loaded or not, while
+  `addcmd(w)` — registered beside it — was left alone. That asymmetry is the
+  tell: `w` has been working and `weather` has not, for the same handler. Same
+  family as the dependency-block ordering bug in revision 2026092600; this one
+  survived that fix because it tests a name nothing defines. The sample config
+  also declared the entry under prefix `arm`, which the plugin overrode at load.
+
+- **`cfg(weather:key)` was two different API keys sharing one name.** The sample
+  declared it twice, thirteen lines apart — once for openweathermap.org, once
+  for opencagedata.com — and the second won. The two plugins read it as
+  different things: `weather.tcl` wants an OpenWeatherMap key for forecasts,
+  `weathergov.tcl` wants an OpenCage key to geocode a place name. With both
+  loaded, whichever key you set, the other plugin received a key for a service
+  it was not talking to and failed with an authentication error from the far end
+  rather than anything pointing at the config. The geocoding key is now
+  `cfg(weather:geo:key)`; `conf:sensitive`'s `*:key` suffix rule already covers
+  it, so `conf` will not echo it to a channel.
+
+- **`report`'s fallback guard tested a qualified name from inside its own
+  namespace.** `if {[info commands "arm::report"] eq ""}` runs inside
+  `namespace eval arm`, so it resolves against `::arm` — `::arm::arm::report` —
+  which never exists. The guard always fired and the fallback was always
+  defined, harmless only because the real `report` later in the file replaced
+  it. `debug`'s guard four lines above tests the unqualified name correctly.
+
+- **Thirteen output lines left IRC bold open**, carrying an odd number of
+  `\002` so the bold ran to the end of the line. Four are user-facing replies —
+  `register`, `adduser` (twice) and `deluser` — where the "(uid: N)" suffix was
+  written `\002(\002uid:\002 $userid\002)\002`. They now use the form the rest
+  of the file uses: plain parentheses, bold label. The other nine are `debug`
+  lines in `update:config`, `update:install` and the WHO handler.
+
+### Added
+
+- Help files for the five registered commands that had none: `captcha`,
+  `chanlist`, `help`, `reload` and `time`.
+
+### Upgrade notes
+
+- `whois` needs adding to your own config to become available —
+  `set addcmd(whois) {  userdb    1          pub msg dcc  }` — since the patch
+  only updates `armour.conf.sample`.
+- `filecount` in `.version` must go from 134 to 139 for the five new help
+  files, or `update install` fetches a partial tree on other bots.
+- Global blacklist entries now really are removed when their ban is lifted.
+  Expect `(auto)` global entries to stop accumulating.
+- **If you use the weathergov plugin, move your OpenCage key to the new
+  setting**: `conf weather:geo:key <key>`, and set `cfg(weather:key)` to your
+  openweathermap.org key. Until then weathergov reports its key as unset.
+- `weather` starts working after a rehash; it has never worked before.
+
+
+---
+
+## Release — revision 2026102802
+
+A static pass over `armour.tcl` — variables read in a procedure that nothing in
+it binds, and assignments whose value is never read — turned up five more faults
+of the same kind as the `view dronebl` crash fixed in the previous revision.
+
+### Fixed
+
+- **`country <ip>` threw on every use.** `arm:cmd:country` is the only command
+  procedure in the file that never does
+  `lassign [db:get id,user users curnick $nick] uid user`, yet it ends with
+  `log:cmdlog BOT * 1 $user $uid ...`. The geo answer was sent, then the command
+  died with `can't read "user": no such variable` and was never logged.
+
+- **The bot-to-bot scan relay could not work in either direction.**
+  `bot:send:dnsbl` parsed the request in the wrong field order: the scanner
+  sends `scan:dnsbl <ip> <host> <nick> <ident> <host> <chan>` and the procedure
+  did `lassign $text nick ident host ip chan`, so `$ip` held the ident — and was
+  then handed to `rbl:score` — while the real channel was dropped.
+  `bot:recv:port` lassigned a second `host` between `ip` and `chan`, so `$chan`
+  became the first open port number, and the port list then started on the
+  channel. `bot:recv:dnsbl` read `$nuh` and `$target`, neither of which it sets,
+  had an ident mask missing its `@`, and ended a guard in `returnl`, which is
+  not a command. These are `bind bot` handlers for distributed scanning, inert
+  unless bots relay scans to each other, which is presumably why it went
+  unnoticed. The wire format is unchanged, so bots on older code stay
+  compatible — they were producing nothing useful either way.
+
+- **`data:idban` was never written.** `kickban` declares `variable data:idban`
+  and then writes `set idban($chan,$id) $mask` — a local array, discarded on
+  return. `arm:cmd:rem` tests `info exists data:idban($chan,$id)`, which was
+  therefore always false, so removing a whitelist entry never lifted the ban
+  that entry had placed. The key is now also unset once the entry is gone, so
+  the array cannot grow without bound.
+
+- **`add:conflicts` ignored the channel it was given** (introduced in revision
+  2026102800). It read the entry's channel into a variable and never compared
+  it, so the "overlaps existing …" note listed matching entries from every
+  channel the bot knows, with no indication of which. It now reports an entry
+  only when that entry can act on the target channel — same channel, a global
+  (`*`) entry, or any channel when the new entry is itself global — and names
+  the channel in the note.
+
+- Two dead-value cleanups with no behaviour change: `arm:cmd:mod` fetched
+  `limit`, `action`, `hits`, `depends` and `reason` out of the entries dict and
+  read none of them, and set `reason` from the entry's reason before immediately
+  replacing it with the entry's `depends`; `arm:cmd:showlog` set a `flag_max`
+  that nothing read (`-max` works through `$max`, unaffected). The remaining
+  ~100 never-read assignments are left alone.
+
+### Upgrade notes
+
+- `rem <id>` on a whitelist entry now really does lift the ban that entry
+  placed, which it has never done before. If you relied on the ban surviving
+  the entry's removal, it no longer will.
+- The `add` overlap note is quieter and names the channel each overlapping
+  entry is on.
+
+---
+
+## Release — revision 2026102800
+
+### Added
+
+- **`add dronebl` takes the submission class.** It always submitted with
+  `cfg(dronebl:type)`, and nothing typed on the command line could change it:
+  the class was read from the config at submit time, and everything after the
+  value became the comment — which DroneBL submissions then discarded unused.
+  So `add dronebl ip 1.2.3.4 19` submitted as type 17 and dropped the 19
+  silently. `rem` and `view` already accepted an optional trailing class, and
+  `::dronebl::submit` already honours a leading integer, so `add` was the only
+  one of the three throwing the capability away. The syntax is now
+
+      add ?chan? <dronebl|ircbl> <host|ip|last> <value1,value2..> [type] [comment]
+
+  A number in that position is the class for that submission only; anything
+  else is the comment, as before, so existing commands keep working. The
+  success reply names the class it used. Resolution is one shared proc,
+  `rbl:type`, rather than three inline copies of the same fallback.
+
+  Per-channel classes remain impossible: `cfg:get` ignores its `$chan` argument
+  for everything except `chan:method`, so `cfg(dronebl:type)` is one global
+  value. To change the default permanently, `conf dronebl:type <n>` — which
+  writes to the config file and so survives a restart.
+
+- `help/add.help`, `help/rem.help` and `help/view.help` documented none of the
+  DroneBL/IRCBL forms. They do now.
+
+### Security
+
+- **`add dronebl` did not read its own access gate.** `candronebl` and
+  `canircbl` are computed from `cfg(dronebl:lvl)` / `cfg(ircbl:lvl)` and then
+  were never consulted in the RBL branch, so any user allowed to run `add`
+  could submit with the bot's DroneBL RPC key regardless of level. The config
+  warns that "you are responsible for DroneBL submissions with this key —
+  allocate access with care". The level is now enforced, and access to one list
+  is not access to the other.
+
+### Fixed
+
+- **`view dronebl <ip>` could never work.** It tested `$value` and `$method`,
+  which `arm:cmd:view` never sets, so every invocation threw
+  `can't read "value": no such variable` on a live bot. Had that read not
+  thrown, the guard below it tested `$method` against `"ip"`/`"host"` — a
+  method argument `view` has no syntax for — so the loop would have rejected
+  every address anyway. It also hardcoded `[lindex $arg 1]` as the address, so
+  `view #chan dronebl <ip>` looked up the word "dronebl". The branch now reads
+  its address and class from the argument positions it actually has.
+
+- **`rem`'s DroneBL guard never fired.** The no-access branch set `norbl`,
+  while the check below reads `nodronebl`, which stayed 0 — so with libdronebl
+  absent the command fell through and called `::dronebl::lookup` on a namespace
+  that does not exist. Same mistake as the `canircrbl` typo in `add`, which
+  left `canircbl` at 0 and the usage text wrong. Both fixed, plus a guard so
+  holding IRCBL access does not let a DroneBL removal through.
+
+- **The hostname path in `add`, `rem` and `view` was dead code.** The guard read
+  `![isValidIP $ip] && {set ip [dns:lookup $ip]} eq "error"`, where
+  `{set ip [dns:lookup $ip]}` is a braced *string* and never equals `"error"`.
+  The assignment never ran, so a hostname was never resolved and the clause was
+  always false. DroneBL survived it because `::dronebl::submit` resolves
+  internally; `ircbl:query` received the unresolved hostname. The lookup now
+  happens, and its result must be a valid IP, so a name that does not resolve
+  is rejected rather than submitted.
+
+- `add`'s comment index was fixed at 3 regardless of the optional channel
+  argument, so `add #dallas dronebl ip 1.2.3.4 drone detected` stored the IP
+  itself as the start of the comment.
+
+### Upgrade notes
+
+- If any account below `cfg(dronebl:lvl)` (default 500) has been relying on
+  `add dronebl`, it will now be refused. Raise that account's level or lower
+  `dronebl:lvl` deliberately.
+- A hostname that does not resolve is now rejected by `add`/`rem`/`view`
+  instead of being passed through. This is the intended behaviour of the
+  original guard.
+
+---
+
+## Release — revision 2026092700
 
 The openai plugin works as of the previous release; these make its answers
 correct and let it use a current model.
@@ -412,9 +731,16 @@ remaining hardening items.
 
 These remain open as of the Unreleased section above:
 
-- `cfg(ircbl:net)` is referenced by the IRCBL *delete* query but is not defined
-  anywhere, so with `cfg(ircbl)` enabled a removal logs a "setting not found"
-  config error and sends an empty network field. Dormant while IRCBL is off.
+- **IRCBL support is not implemented.** `ircbl:query` is called in three places
+  — `add ircbl`, `rem ircbl`, and the scan/ban path — but is defined nowhere in
+  the tree, so each call raises `invalid command name "ircbl:query"`. The third
+  site is the one that matters: it is reached through the per-entry `ircbl` flag
+  (`mod <id> ircbl on`, or `rbl on`), not through `cfg(ircbl)`, so setting that
+  flag on any blacklist entry makes every subsequent ban from it throw after the
+  kickban. The two manual sites also disagree on arity with each other.
+  Separately, `cfg(ircbl:net)` is referenced by the IRCBL delete query and is not
+  defined either. Either implement the feature or fence off all three call sites
+  and the `mod` flag; until then, do not set the `ircbl` entry flag.
 
 - **TLS certificate verification is not enabled** on any HTTPS connection,
   including the GitHub-based updater. Traffic interception could deliver
@@ -424,5 +750,5 @@ These remain open as of the Unreleased section above:
 - Updates have no signature/checksum verification.
 - Unbounded growth of some per-nick state arrays; no RFC-1459 casemapping; the
   ircu `raw:who` (354) parser has the same list-parsing issue as 352; the
-  bundled `openai` plugin has JSON-escaping and SSRF issues (dormant unless
+  bundled `openai` plugin's `image` command has an SSRF issue (dormant unless
   loaded).
