@@ -1,0 +1,220 @@
+#!/usr/bin/env tclsh
+# ------------------------------------------------------------------------------------------------
+# Armour: installer, eggdrop config sample, deploy samples, and two reporting slips (patch 38)
+#
+#   - install.sh: ARMOUR_LAODED was a typo for ARMOUR_LOADED, so add_bot's reset never applied;
+#     deploy_from_file took $@ unquoted; eight bare cd calls could leave the script running in the
+#     wrong directory; ask_yes used "return true", which bash rejects, so both branches reported
+#     failure; and a local "extra" was set and never read.
+#   - eggdrop.conf.sample built env(TZ) as "$timezone$offset" = "UTC+5".  POSIX TZ offsets are
+#     inverted, so that means UTC-5, and a fixed offset has no DST rule -- which is why showlog
+#     could report 12:14 for a command run at 13:14.
+#   - deploy's armSettings included "web", which neither .ini sample documented.
+#   - update:config's summary printed $new where it meant $existrblcount, and labelled a new
+#     count with $existrbltext.
+#
+#   Usage:  tclsh tests/tooling.test
+# ------------------------------------------------------------------------------------------------
+
+package require tcltest
+namespace import ::tcltest::*
+
+set root [file join [file dirname [info script]] ..]
+proc slurp {path} { set fh [open $path r]; set d [read $fh]; close $fh; return $d }
+proc have {path} { return [file exists [file join $::root $path]] }
+
+# ------------------------------------------------------------------------------------------------
+# install.sh
+# ------------------------------------------------------------------------------------------------
+
+test sh-syntax {install.sh parses} -constraints {} -body {
+    global root
+    if {![have install.sh]} { return "skipped" }
+    set rc [catch {exec bash -n [file join $root install.sh]} out]
+    if {$rc} { return $out }
+    return ok
+} -result ok
+
+test sh-no-tcl-return {no "return true" or "return false" -- bash rejects both} -body {
+    global root
+    if {![have install.sh]} { return {} }
+    set bad {}
+    set n 0
+    foreach l [split [slurp [file join $root install.sh]] \n] {
+        incr n
+        if {[regexp {^\s*return\s+(true|false)\s*$} $l]} { lappend bad $n }
+    }
+    set bad
+} -result {}
+
+test sh-return-semantics {bash really does reject a non-numeric return} -body {
+    # -- documents why the above matters, rather than taking it on trust
+    set rc [catch {exec bash -c {f() { return true; }; f} } out]
+    # -- bash prints "numeric argument required" and the function returns 2
+    list [expr {$rc != 0 ? "errors" : "accepted"}] \
+         [expr {[string match "*numeric argument*" $out] ? "says-why" : "quiet"}]
+} -result {errors says-why}
+
+test sh-guarded-cd {every cd is guarded, so a failure cannot silently continue elsewhere} -body {
+    global root
+    if {![have install.sh]} { return {} }
+    set bad {}
+    set n 0
+    foreach l [split [slurp [file join $root install.sh]] \n] {
+        incr n
+        if {[regexp {^\s*#} $l]} { continue }
+        if {![regexp {^\s*cd\s+\S} $l]} { continue }
+        if {[string match "*||*" $l]} { continue }
+        lappend bad $n
+    }
+    set bad
+} -result {}
+
+test sh-armour-loaded {the ARMOUR_LAODED typo is gone and the real variable is reset} -body {
+    global root
+    if {![have install.sh]} { return {ok ok} }
+    set s [slurp [file join $root install.sh]]
+    list [expr {[string first "ARMOUR_LAODED" $s] >= 0 ? "typo-present" : "ok"}] \
+         [expr {[regexp -all {ARMOUR_LOADED=false} $s] >= 2 ? "ok" : "not-reset"}]
+} -result {ok ok}
+
+test sh-quoted-args {the -f dispatch quotes its arguments} -body {
+    global root
+    if {![have install.sh]} { return ok }
+    set s [slurp [file join $root install.sh]]
+    list [expr {[regexp {deploy_from_file "\$@"} $s] ? "ok" : "missing"}] \
+         [expr {[regexp {deploy_from_file \$@} $s] ? "unquoted" : "ok"}]
+} -result {ok ok}
+
+test sh-shellcheck {shellcheck reports nothing at warning level or above} -body {
+    global root
+    if {![have install.sh]} { return ok }
+    if {[catch {exec which shellcheck}]} { return ok };  # -- not installed: nothing to assert
+    set rc [catch {exec shellcheck -S warning -f gcc [file join $root install.sh]} out]
+    if {$out eq ""} { return ok }
+    return $out
+} -result ok
+
+# ------------------------------------------------------------------------------------------------
+# eggdrop.conf.sample -- the timezone that made timestamps an hour out
+# ------------------------------------------------------------------------------------------------
+
+test tz-not-composed {env(TZ) is no longer built from timezone plus a numeric offset} -body {
+    global root
+    if {![have eggdrop.conf.sample]} { return ok }
+    set s [slurp [file join $root eggdrop.conf.sample]]
+    set bad {}
+    foreach l [split $s \n] {
+        if {[regexp {^\s*#} $l]} { continue }
+        if {[regexp {set env\(TZ\)\s+"\$timezone\$offset"} $l]} { lappend bad composed }
+    }
+    set bad
+} -result {}
+
+test tz-posix-inversion {a POSIX offset means the opposite of what it reads like} -body {
+    # -- 1761930840 is 2025-10-31 17:14 UTC
+    set t 1761930840
+    set utc  [clock format $t -format %H:%M -timezone :UTC]
+    set plus [clock format $t -format %H:%M -timezone UTC+5]
+    # -- "UTC+5" yields five hours BEHIND UTC, not ahead
+    list $utc $plus
+} -result {17:14 12:14}
+
+test tz-fixed-offset-has-no-dst {a fixed offset is an hour out for half the year} -body {
+    # -- same instant, formatted with the old fixed offset and with a real zone
+    set t 1761930840
+    list [clock format $t -format %H:%M -timezone UTC+5] \
+         [clock format $t -format %H:%M -timezone :America/New_York]
+} -result {12:14 13:14}
+
+test tz-sample-is-coherent {the sample's offset and zone no longer contradict each other} -body {
+    global root
+    if {![have eggdrop.conf.sample]} { return ok }
+    set s [slurp [file join $root eggdrop.conf.sample]]
+    if {![regexp -line {^set offset "([^"]*)"} $s -> off]} { return "no offset" }
+    if {![regexp -line {^set timezone "([^"]*)"} $s -> zone]} { return "no timezone" }
+    # -- UTC with a non-zero offset is self-contradictory
+    expr {$zone eq "UTC" && $off ne "0" ? "contradiction" : "ok"}
+} -result ok
+
+# ------------------------------------------------------------------------------------------------
+# deploy samples must document every setting deploy writes
+# ------------------------------------------------------------------------------------------------
+
+test deploy-samples-complete {every Armour setting deploy writes appears in both .ini samples} -body {
+    global root
+    set src [slurp [file join $root armour.tcl]]
+    if {![regexp {set armSettings "(.*?)"} $src -> block]} { return "armSettings not found" }
+    regsub -all {\\\s*\n\s*} $block " " block
+    set bad {}
+    foreach f [glob -nocomplain -directory [file join $root deploy] *.ini.sample] {
+        set s [slurp $f]
+        foreach setting $block {
+            if {$setting eq ""} { continue }
+            if {![regexp -line "^[string map {( \\\\( ) \\\\) : :} $setting]=" $s]} {
+                lappend bad "[file tail $f]: $setting"
+            }
+        }
+    }
+    lsort -unique $bad
+} -result {}
+
+# ------------------------------------------------------------------------------------------------
+# one unguarded definition per procedure, across the whole tree
+# ------------------------------------------------------------------------------------------------
+
+test one-unguarded-definition {no procedure has two unguarded definitions anywhere} -body {
+    global root
+    set files [list [file join $root armour.tcl]]
+    foreach pat {plugins/*.tcl plugins/*/*.tcl packages/*.tcl} {
+        foreach f [glob -nocomplain -directory $root $pat] { lappend files $f }
+    }
+    set seen [dict create]
+    foreach f $files {
+        set lines [split [slurp $f] \n]
+        for {set i 0} {$i < [llength $lines]} {incr i} {
+            if {![regexp {^\s*proc\s+(\S+)\s+\{} [lindex $lines $i] -> p]} { continue }
+            set guarded 0
+            for {set j [expr {$i - 5}]} {$j < $i} {incr j} {
+                if {$j < 0} { continue }
+                if {[string match "*info commands*" [lindex $lines $j]]} { set guarded 1 }
+            }
+            if {!$guarded} { dict lappend seen [string trim $p "{}"] "[file tail $f]:[expr {$i+1}]" }
+        }
+    }
+    set bad {}
+    dict for {name at} $seen {
+        if {[llength $at] > 1} { lappend bad "$name: [join $at {, }]" }
+    }
+    lsort $bad
+} -result {}
+
+# ------------------------------------------------------------------------------------------------
+# update:config's summary lines must report the count they tested
+# ------------------------------------------------------------------------------------------------
+
+test summary-vars-match {each summary line prints the count its condition tested} -body {
+    global root
+    set bad {}
+    set n 0
+    foreach l [split [slurp [file join $root armour.tcl]] \n] {
+        incr n
+        if {![regexp {if \{\$(\w+) ne 0\} \{ debug 0 "\\002update:config:\\002 \\002\$(\w+)\\002} $l -> cond shown]} { continue }
+        if {$cond ne $shown} { lappend bad "line $n: tests \$$cond, prints \$$shown" }
+    }
+    set bad
+} -result {}
+
+test summary-labels-match {each summary line uses the label matching its count} -body {
+    global root
+    set bad {}
+    set n 0
+    foreach l [split [slurp [file join $root armour.tcl]] \n] {
+        incr n
+        if {![regexp {if \{\$(\w+)count ne 0\} \{ debug 0 "[^\n]*\$(\w+)text:} $l -> cpre tpre]} { continue }
+        if {$cpre ne $tpre} { lappend bad "line $n: ${cpre}count labelled with ${tpre}text" }
+    }
+    set bad
+} -result {}
+
+cleanupTests

@@ -1,0 +1,278 @@
+#!/usr/bin/env tclsh
+# ------------------------------------------------------------------------------------------------
+# Armour: the four config settings nothing read, and a trap for command errors (patch 41)
+#
+# Four settings were declared in armour.conf.sample and never read, so setting them did nothing:
+#
+#   cfg(adapt)           master switch for adaptive floodnet detection.  adapt:types:join,
+#                        adapt:types:who and adapt:rate WERE read, so detection was effectively
+#                        always on and cfg(adapt) 0 had no effect.  check:floodnet already gated
+#                        its adaptive half on $doadaptive, set from the ident test alone, so the
+#                        switch is a widening of that condition -- gating the whole procedure
+#                        would also have disabled the manual joins:secs:hold entries it handles.
+#   cfg(lockegg:flag)    the flag required for the eggdrop commands the lockegg block re-binds.
+#                        The block is 140 unbinds followed by 122 re-binds, every one at a
+#                        hardcoded n|-.  The unbinds must keep their original flags, since an
+#                        unbind only matches the flags eggdrop bound the command with.
+#   cfg(country:ident)   whether blacklist scans of type 'country' run for a client with a
+#                        resolved ident.  Whitelist scans always run.
+#   cfg(text:newcomer)   a per-channel default for the per-entry onlynew flag, in the text path.
+#
+# Also: coroexec created the coroutine with no error handling, so a throw inside any command
+# handler left the user with no reply and only a raw Tcl error in the log -- which is how a command
+# broken on every single use goes unnoticed.  It now runs through coro:wrap, which catches.
+#
+#   Usage:  tclsh tests/deadcfg.test
+# ------------------------------------------------------------------------------------------------
+
+package require tcltest
+namespace import ::tcltest::*
+
+set root [file join [file dirname [info script]] ..]
+set src  [file join $root armour.tcl]
+set conf [file join $root armour.conf.sample]
+foreach f [list $src $conf] {
+    if {![file exists $f]} { puts stderr "cannot find $f"; exit 2 }
+}
+proc slurp {path} { set fh [open $path r]; set d [read $fh]; close $fh; return $d }
+
+set text    [slurp $src]
+set lines   [split $text \n]
+set cfgtext [slurp $conf]
+
+test tree-loaded {the suite can see both files -- not vacuous} -body {
+    global lines cfgtext
+    list [expr {[llength $lines] > 20000 ? "ok" : "short"}] \
+         [expr {[string length $cfgtext] > 10000 ? "ok" : "short"}]
+} -result {ok ok}
+
+# ------------------------------------------------------------------------------------------------
+# every setting the sample declares must be read somewhere
+# ------------------------------------------------------------------------------------------------
+
+test four-settings-now-read {the four formerly dead settings are read in the code} -body {
+    global text
+    set bad {}
+    foreach s {adapt lockegg:flag country:ident text:newcomer} {
+        if {![regexp "cfg:get ${s}\[ \\]\]" $text]} { lappend bad $s }
+    }
+    set bad
+} -result {}
+
+test settings-still-declared {and are still declared in the sample} -body {
+    global cfgtext
+    set bad {}
+    foreach s {adapt lockegg:flag country:ident text:newcomer} {
+        if {![regexp -line "^set cfg\\([string map {( \\( ) \\)} $s]\\)" $cfgtext]} { lappend bad $s }
+    }
+    set bad
+} -result {}
+
+# ------------------------------------------------------------------------------------------------
+# cfg(adapt): widens the existing gate, does not gate the whole procedure
+# ------------------------------------------------------------------------------------------------
+
+test adapt-gates-doadaptive {the switch widens the $doadaptive condition} -body {
+    global text
+    expr {[regexp {if \{\[cfg:get adapt \$chan\] && \[string match "~\*" \$ident\]\} \{ set doadaptive 1 \}} $text] \
+            ? "ok" : "missing"}
+} -result ok
+
+test adapt-keeps-ident-test {the no-identd condition is still required} -body {
+    global text
+    # -- both conditions must hold: the setting alone must not enable it for every client
+    expr {[regexp {\[cfg:get adapt \$chan\] && \[string match "~\*" \$ident\]} $text] ? "ok" : "lost"}
+} -result ok
+
+test adapt-does-not-gate-cumulative {manual joins:secs:hold entries are not caught by the switch} -body {
+    global lines
+    # -- locate the adaptive gate and the cumulative-entry handling; the latter must sit OUTSIDE
+    set gate -1; set cumulative -1; set n 0
+    foreach l $lines {
+        incr n
+        if {$gate < 0 && [regexp {if \{\$doadaptive\}} $l]} { set gate $n }
+        if {[string match "*skipping cumulative entry*" $l]} { set cumulative $n }
+    }
+    # -- both must exist, and the cumulative code must not be inside the gated block
+    expr {$gate > 0 && $cumulative > $gate ? "ok" : "gate $gate cumulative $cumulative"}
+} -result ok
+
+test adapt-semantics {the gate is a logical AND of setting and ident} -body {
+    # -- documents the intended truth table
+    set out {}
+    foreach {enabled ident} {1 ~user 1 user 0 ~user 0 user} {
+        set doadaptive [expr {$enabled && [string match "~*" $ident]}]
+        lappend out "$enabled/$ident=$doadaptive"
+    }
+    set out
+} -result {1/~user=1 1/user=0 0/~user=0 0/user=0}
+
+# ------------------------------------------------------------------------------------------------
+# cfg(lockegg:flag): the re-binds are parameterised, the unbinds are not
+# ------------------------------------------------------------------------------------------------
+
+proc lockegg_block {} {
+    global lines
+    set a -1; set b -1; set n 0
+    foreach l $lines {
+        incr n
+        if {$a < 0 && [regexp {^if \{\[arm::cfg:get lockegg } $l]} { set a $n }
+        if {[string trim $l] eq "# -- end lockegg"} { set b $n; break }
+    }
+    if {$a < 0 || $b < 0} { return {} }
+    return [lrange $lines [expr {$a - 1}] [expr {$b - 1}]]
+}
+
+test lockegg-block-found {the lockegg block is locatable -- not vacuous} -body {
+    expr {[llength [lockegg_block]] > 200 ? "ok" : "only [llength [lockegg_block]] lines"}
+} -result ok
+
+test lockflag-defined {the flag variable is set from the config, inside the block} -body {
+    set body [lockegg_block]
+    set i [lsearch -glob $body {*set lockflag *}]
+    if {$i < 0} { return "not set" }
+    expr {[string match {*arm::cfg:get lockegg:flag *} [lindex $body $i]] ? "ok" : "wrong source"}
+} -result ok
+
+test lockflag-before-use {the variable is set before the first bind that uses it} -body {
+    set body [lockegg_block]
+    set def [lsearch -glob $body {*set lockflag *}]
+    set use -1
+    for {set i 0} {$i < [llength $body]} {incr i} {
+        if {[regexp {^\s*bind .*\$lockflag} [lindex $body $i]]} { set use $i; break }
+    }
+    expr {$def >= 0 && $use > $def ? "ok" : "def $def use $use"}
+} -result ok
+
+test rebinds-parameterised {no re-bind in the block still hardcodes a flag} -body {
+    set bad {}
+    foreach l [lockegg_block] {
+        if {![regexp {^\s*bind } $l]} { continue }
+        if {[string match {*$lockflag*} $l]} { continue }
+        lappend bad [string trim $l]
+    }
+    set bad
+} -result {}
+
+test rebind-count {all 122 re-binds were converted} -body {
+    set n 0
+    foreach l [lockegg_block] {
+        if {[regexp {^\s*bind .*\$lockflag} $l]} { incr n }
+    }
+    set n
+} -result 122
+
+test unbinds-untouched {no unbind was rewritten -- an unbind must match the original flags} -body {
+    set bad {}
+    foreach l [lockegg_block] {
+        if {![regexp {^\s*unbind } $l]} { continue }
+        if {[string match {*$lockflag*} $l]} { lappend bad [string trim $l] }
+    }
+    set bad
+} -result {}
+
+test unbind-flags-varied {the unbinds still carry their several different flag masks} -body {
+    set flags {}
+    foreach l [lockegg_block] {
+        if {[regexp {^\s*unbind\s+\S+\s+(\S+)} $l -> f]} { lappend flags $f }
+    }
+    # -- eggdrop bound these commands with different flags; they must not have been flattened
+    expr {[llength [lsort -unique $flags]] > 5 ? "ok" : "only [llength [lsort -unique $flags]] distinct"}
+} -result ok
+
+test lockflag-format {the flag is built as <flag>|- , the global/channel form eggdrop expects} -body {
+    set body [lockegg_block]
+    set i [lsearch -glob $body {*set lockflag *}]
+    expr {[string match {*\]|-"*} [lindex $body $i]] ? "ok" : "wrong format"}
+} -result ok
+
+# ------------------------------------------------------------------------------------------------
+# cfg(country:ident): blacklist only, whitelist always scanned
+# ------------------------------------------------------------------------------------------------
+
+test country-gate-present {the country branch consults the setting} -body {
+    global text
+    expr {[regexp {\$method eq "country" && \$ipscan && \(\$ltype eq "white"} $text] ? "ok" : "missing"}
+} -result ok
+
+test country-whitelist-always {a whitelist country entry scans regardless of the setting} -body {
+    # -- replays the gate's truth table
+    set out {}
+    foreach {ltype setting ident} {white 0 user  white 0 ~user  black 0 user  black 0 ~user
+                                   black 1 user  black 1 ~user} {
+        set run [expr {$ltype eq "white" || $setting || [string match "~*" $ident]}]
+        lappend out "$ltype/$setting/$ident=$run"
+    }
+    set out
+} -result {white/0/user=1 white/0/~user=1 black/0/user=0 black/0/~user=1 black/1/user=1 black/1/~user=1}
+
+test country-ipscan-still-required {the existing $ipscan condition is retained} -body {
+    global text
+    expr {[regexp {\$method eq "country" && \$ipscan &&} $text] ? "ok" : "lost"}
+} -result ok
+
+# ------------------------------------------------------------------------------------------------
+# cfg(text:newcomer): a default for the per-entry flag, in the text path only
+# ------------------------------------------------------------------------------------------------
+
+test newcomer-default-applied {both pubm:scan sites treat the setting as a default} -body {
+    global text
+    expr {[regexp -all {\(\[dict get \$entries \$id onlynew\] \|\| \[cfg:get text:newcomer \$chan\]\) && \$newcomer ne 1} $text]}
+} -result 2
+
+test newcomer-join-path-untouched {the join-path sites still test the entry flag alone} -body {
+    global text
+    # -- scan:match keeps the per-entry test: the setting is scoped to text matching
+    expr {[regexp -all {\[dict get \$entries \$id onlynew\] && \$newcomer ne 1} $text]}
+} -result 2
+
+test newcomer-semantics {entry flag OR channel setting, and only for a non-newcomer} -body {
+    set out {}
+    foreach {flag setting newcomer} {0 0 0  0 0 1  1 0 0  1 0 1  0 1 0  0 1 1} {
+        set skip [expr {($flag || $setting) && $newcomer ne 1}]
+        lappend out "$flag$setting$newcomer=$skip"
+    }
+    set out
+} -result {000=0 001=0 100=1 101=0 010=1 011=0}
+
+# ------------------------------------------------------------------------------------------------
+# coroexec: a command error must be caught, logged, and not lost
+# ------------------------------------------------------------------------------------------------
+
+test coroexec-wraps {coroexec runs the handler through coro:wrap} -body {
+    global text
+    list [expr {[regexp {coroutine coro_\[incr ::coroidx\] coro:wrap \{\*\}\$args} $text] ? "ok" : "missing"}] \
+         [expr {[regexp {coroutine coro_\[incr ::coroidx\] \{\*\}\$args} $text] ? "unwrapped-still-there" : "ok"}]
+} -result {ok ok}
+
+test corowrap-catches {coro:wrap catches and logs} -body {
+    global text
+    list [expr {[regexp {proc coro:wrap \{args\} \{} $text] ? "ok" : "missing"}] \
+         [expr {[regexp {if \{\[catch \{\{\*\}\$args\} error\]\}} $text] ? "ok" : "missing"}] \
+         [expr {[regexp {error in \[lindex \$args 0\]} $text] ? "ok" : "missing"}]
+} -result {ok ok ok}
+
+test yield-survives-catch {a coroutine that yields still works when wrapped in catch} -body {
+    # -- the property the whole change depends on: catch must not break suspension
+    proc ::_wrap {args} { if {[catch {{*}$args} e]} { return "caught:$e" } ; return "clean" }
+    proc ::_y {n} { for {set i 0} {$i < $n} {incr i} { yield "tick$i" } ; return "done" }
+    coroutine ::_c1 ::_wrap ::_y 3
+    set seen {}
+    lappend seen [::_c1]
+    lappend seen [::_c1]
+    ::_c1
+    set seen
+} -result {tick1 tick2}
+
+test error-after-yield-caught {an error raised after a yield is caught, not propagated} -body {
+    proc ::_wrap2 {args} { if {[catch {{*}$args} e]} { set ::_caught $e ; return } ; return }
+    proc ::_t {} { yield "first" ; error "boom" }
+    set ::_caught ""
+    # -- [coroutine] starts the body at once, so it returns the FIRST yield itself
+    set first [coroutine ::_c2 ::_wrap2 ::_t]
+    # -- resuming runs on to the error, which coro:wrap catches rather than propagating here
+    set rc [catch {::_c2} outer]
+    list $first $::_caught [expr {$rc ? "propagated" : "contained"}]
+} -result {first boom contained}
+
+cleanupTests

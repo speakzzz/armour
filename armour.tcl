@@ -494,6 +494,9 @@ bind msg o|o key *msg:key
 # -- strip eggdrop bare by disabling default commands
 if {[arm::cfg:get lockegg *]} {
 
+     # -- flag required for the eggdrop commands re-bound below; "n" (owner) by default
+     set lockflag "[arm::cfg:get lockegg:flag *]|-"
+
      unbind msg m|m status *msg:status 
      #unbind msg -|- pass *msg:pass 
      unbind msg n|- die *msg:die 
@@ -641,128 +644,128 @@ if {[arm::cfg:get lockegg *]} {
      unbind dcc t|m +host *dcc:+host
      unbind dcc t|- +bot *dcc:+bot
 
-     bind dcc  n|- binds *dcc:binds
-     bind dcc  n|- relay *dcc:relay
-     bind dcc  n|- rehash *dcc:rehash
-     bind dcc  n|- assoc *dcc:assoc
-     bind dcc  n|- store *dcc:store
-     bind dcc  n|- topic *dcc:topic
-     bind dcc  n|- say *dcc:say
-     bind dcc  n|- msg *dcc:msg
-     bind dcc  n|- kickban *dcc:kickban
-     bind dcc  n|- kick *dcc:kick
-     bind dcc  n|- invite *dcc:invite
-     bind dcc  n|- devoice *dcc:devoice
-     bind dcc  n|- voice *dcc:voice
-     bind dcc  n|- dehalfop *dcc:dehalfop
-     bind dcc  n|- halfop *dcc:halfop
-     bind dcc  n|- deop *dcc:deop
-     bind dcc  n|- op *dcc:op
-     bind dcc  n|- channel *dcc:channel
-     bind dcc  n|- act *dcc:act
-     bind dcc  n|- resetinvites *dcc:resetinvites
-     bind dcc  n|- resetexempts *dcc:resetexempts
-     bind dcc  n|- resetbans *dcc:resetbans
-     bind dcc  n|- reset *dcc:reset
-     bind dcc  n|- deluser *dcc:deluser
-     bind dcc  n|- adduser *dcc:adduser
-     bind dcc  n|- unstick *dcc:unstick
-     bind dcc  n|- stick *dcc:stick
-     bind dcc  n|- info *dcc:info
-     bind dcc  n|- chinfo *dcc:chinfo
-     bind dcc  n|- chansave *dcc:chansave
-     bind dcc  n|- chanset *dcc:chanset
-     bind dcc  n|- chanload *dcc:chanload
-     bind dcc  n|- chaninfo *dcc:chaninfo
-     bind dcc  n|- invites *dcc:invites
-     bind dcc  n|- exempts *dcc:exempts
-     bind dcc  n|- -invite *dcc:-invite
-     bind dcc  n|- -exempt *dcc:-exempt
-     bind dcc  n|- bans *dcc:bans
-     bind dcc  n|- -chrec *dcc:-chrec
-     bind dcc  n|- -chan *dcc:-chan
-     bind dcc  n|- -ban *dcc:-ban
-     bind dcc  n|- +chrec *dcc:+chrec
-     bind dcc  n|- +chan *dcc:+chan
-     bind dcc  n|- +invite *dcc:+invite
-     bind dcc  n|- +exempt *dcc:+exempt
-     bind dcc  n|- +ban *dcc:+ban
-     bind dcc  n|- clearqueue *dcc:clearqueue
-     bind dcc  n|- servers *dcc:servers
-     bind dcc  n|- jump *dcc:jump
-     bind dcc  n|- dump *dcc:dump
-     bind dcc  n|- relang *dcc:relang
-     bind dcc  n|- lstat *dcc:lstat
-     bind dcc  n|- ldump *dcc:ldump
-     bind dcc  n|- -lsec *dcc:-lsec
-     bind dcc  n|- +lsec *dcc:+lsec
-     bind dcc  n|- -lang *dcc:-lang
-     bind dcc  n|- +lang *dcc:+lang
-     bind dcc  n|- language *dcc:language
-     bind dcc  n|- whoami *dcc:whoami
-     bind dcc  n|- traffic *dcc:traffic
-     bind dcc  n|- whom *dcc:whom
-     bind dcc  n|- whois *dcc:whois
-     bind dcc  n|- who *dcc:who
-     bind dcc  n|- vbottree *dcc:vbottree
-     bind dcc  n|- uptime *dcc:uptime
-     bind dcc  n|- unloadmod *dcc:unloadmod
-     bind dcc  n|- unlink *dcc:unlink
-     bind dcc  n|- trace *dcc:trace
-     bind dcc  n|- tcl *dcc:tcl
-     bind dcc  n|- su *dcc:su
-     bind dcc  n|- strip *dcc:strip
-     bind dcc  n|- status *dcc:status
-     bind dcc  n|- set *dcc:set
-     bind dcc  n|- save *dcc:save
-     bind dcc  n|- restart *dcc:restart
-     bind dcc  n|- reload *dcc:reload
-     bind dcc  n|- rehelp *dcc:rehelp
-     bind dcc  n|- quit *dcc:quit
-     bind dcc  n|- page *dcc:page
-     bind dcc  n|- nick *dcc:nick
-     bind dcc  n|- handle *dcc:handle
-     bind dcc  n|- newpass *dcc:newpass
-     bind dcc  n|- motd *dcc:motd
-     bind dcc  n|- modules *dcc:modules
-     bind dcc  n|- module *dcc:module
-     bind dcc  n|- me *dcc:me
-     bind dcc  n|- match *dcc:match
-     bind dcc  n|- loadmod *dcc:loadmod
-     bind dcc  n|- link *dcc:link
-     bind dcc  n|- ignores *dcc:ignores
-     bind dcc  n|- help *dcc:help
-     bind dcc  n|- fixcodes *dcc:fixcodes
-     bind dcc  n|- echo *dcc:echo
-     bind dcc  n|- die *dcc:die
-     bind dcc  n|- debug *dcc:debug
-     bind dcc  n|- dccstat *dcc:dccstat
-     bind dcc  n|- console *dcc:console
-     bind dcc  n|- comment *dcc:comment
-     bind dcc  n|- chpass *dcc:chpass
-     bind dcc  n|- chnick *dcc:chnick
-     bind dcc  n|- chhandle *dcc:chhandle
-     bind dcc  n|- chattr *dcc:chattr
-     bind dcc  n|- chat *dcc:chat
-     bind dcc  n|- chaddr *dcc:chaddr
-     bind dcc  n|- bottree *dcc:bottree
-     bind dcc  n|- bots *dcc:bots
-     bind dcc  n|- botinfo *dcc:botinfo
-     bind dcc  n|- botattr *dcc:botattr
-     bind dcc  n|- boot *dcc:boot
-     bind dcc  n|- banner *dcc:banner
-     bind dcc  n|- backup *dcc:backup
-     bind dcc  n|- back *dcc:back
-     bind dcc  n|- away *dcc:away
-     bind dcc  n|- addlog *dcc:addlog
-     bind dcc  n|- -user *dcc:-user
-     bind dcc  n|- -ignore *dcc:-ignore
-     bind dcc  n|- -host *dcc:-host
-     bind dcc  n|- -bot *dcc:-bot
-     bind dcc  n|- +user *dcc:+user
-     bind dcc  n|- +ignore *dcc:+ignore
-     bind dcc  n|- +host *dcc:+host
-     bind dcc  n|- +bot *dcc:+bot
+     bind dcc  $lockflag binds *dcc:binds
+     bind dcc  $lockflag relay *dcc:relay
+     bind dcc  $lockflag rehash *dcc:rehash
+     bind dcc  $lockflag assoc *dcc:assoc
+     bind dcc  $lockflag store *dcc:store
+     bind dcc  $lockflag topic *dcc:topic
+     bind dcc  $lockflag say *dcc:say
+     bind dcc  $lockflag msg *dcc:msg
+     bind dcc  $lockflag kickban *dcc:kickban
+     bind dcc  $lockflag kick *dcc:kick
+     bind dcc  $lockflag invite *dcc:invite
+     bind dcc  $lockflag devoice *dcc:devoice
+     bind dcc  $lockflag voice *dcc:voice
+     bind dcc  $lockflag dehalfop *dcc:dehalfop
+     bind dcc  $lockflag halfop *dcc:halfop
+     bind dcc  $lockflag deop *dcc:deop
+     bind dcc  $lockflag op *dcc:op
+     bind dcc  $lockflag channel *dcc:channel
+     bind dcc  $lockflag act *dcc:act
+     bind dcc  $lockflag resetinvites *dcc:resetinvites
+     bind dcc  $lockflag resetexempts *dcc:resetexempts
+     bind dcc  $lockflag resetbans *dcc:resetbans
+     bind dcc  $lockflag reset *dcc:reset
+     bind dcc  $lockflag deluser *dcc:deluser
+     bind dcc  $lockflag adduser *dcc:adduser
+     bind dcc  $lockflag unstick *dcc:unstick
+     bind dcc  $lockflag stick *dcc:stick
+     bind dcc  $lockflag info *dcc:info
+     bind dcc  $lockflag chinfo *dcc:chinfo
+     bind dcc  $lockflag chansave *dcc:chansave
+     bind dcc  $lockflag chanset *dcc:chanset
+     bind dcc  $lockflag chanload *dcc:chanload
+     bind dcc  $lockflag chaninfo *dcc:chaninfo
+     bind dcc  $lockflag invites *dcc:invites
+     bind dcc  $lockflag exempts *dcc:exempts
+     bind dcc  $lockflag -invite *dcc:-invite
+     bind dcc  $lockflag -exempt *dcc:-exempt
+     bind dcc  $lockflag bans *dcc:bans
+     bind dcc  $lockflag -chrec *dcc:-chrec
+     bind dcc  $lockflag -chan *dcc:-chan
+     bind dcc  $lockflag -ban *dcc:-ban
+     bind dcc  $lockflag +chrec *dcc:+chrec
+     bind dcc  $lockflag +chan *dcc:+chan
+     bind dcc  $lockflag +invite *dcc:+invite
+     bind dcc  $lockflag +exempt *dcc:+exempt
+     bind dcc  $lockflag +ban *dcc:+ban
+     bind dcc  $lockflag clearqueue *dcc:clearqueue
+     bind dcc  $lockflag servers *dcc:servers
+     bind dcc  $lockflag jump *dcc:jump
+     bind dcc  $lockflag dump *dcc:dump
+     bind dcc  $lockflag relang *dcc:relang
+     bind dcc  $lockflag lstat *dcc:lstat
+     bind dcc  $lockflag ldump *dcc:ldump
+     bind dcc  $lockflag -lsec *dcc:-lsec
+     bind dcc  $lockflag +lsec *dcc:+lsec
+     bind dcc  $lockflag -lang *dcc:-lang
+     bind dcc  $lockflag +lang *dcc:+lang
+     bind dcc  $lockflag language *dcc:language
+     bind dcc  $lockflag whoami *dcc:whoami
+     bind dcc  $lockflag traffic *dcc:traffic
+     bind dcc  $lockflag whom *dcc:whom
+     bind dcc  $lockflag whois *dcc:whois
+     bind dcc  $lockflag who *dcc:who
+     bind dcc  $lockflag vbottree *dcc:vbottree
+     bind dcc  $lockflag uptime *dcc:uptime
+     bind dcc  $lockflag unloadmod *dcc:unloadmod
+     bind dcc  $lockflag unlink *dcc:unlink
+     bind dcc  $lockflag trace *dcc:trace
+     bind dcc  $lockflag tcl *dcc:tcl
+     bind dcc  $lockflag su *dcc:su
+     bind dcc  $lockflag strip *dcc:strip
+     bind dcc  $lockflag status *dcc:status
+     bind dcc  $lockflag set *dcc:set
+     bind dcc  $lockflag save *dcc:save
+     bind dcc  $lockflag restart *dcc:restart
+     bind dcc  $lockflag reload *dcc:reload
+     bind dcc  $lockflag rehelp *dcc:rehelp
+     bind dcc  $lockflag quit *dcc:quit
+     bind dcc  $lockflag page *dcc:page
+     bind dcc  $lockflag nick *dcc:nick
+     bind dcc  $lockflag handle *dcc:handle
+     bind dcc  $lockflag newpass *dcc:newpass
+     bind dcc  $lockflag motd *dcc:motd
+     bind dcc  $lockflag modules *dcc:modules
+     bind dcc  $lockflag module *dcc:module
+     bind dcc  $lockflag me *dcc:me
+     bind dcc  $lockflag match *dcc:match
+     bind dcc  $lockflag loadmod *dcc:loadmod
+     bind dcc  $lockflag link *dcc:link
+     bind dcc  $lockflag ignores *dcc:ignores
+     bind dcc  $lockflag help *dcc:help
+     bind dcc  $lockflag fixcodes *dcc:fixcodes
+     bind dcc  $lockflag echo *dcc:echo
+     bind dcc  $lockflag die *dcc:die
+     bind dcc  $lockflag debug *dcc:debug
+     bind dcc  $lockflag dccstat *dcc:dccstat
+     bind dcc  $lockflag console *dcc:console
+     bind dcc  $lockflag comment *dcc:comment
+     bind dcc  $lockflag chpass *dcc:chpass
+     bind dcc  $lockflag chnick *dcc:chnick
+     bind dcc  $lockflag chhandle *dcc:chhandle
+     bind dcc  $lockflag chattr *dcc:chattr
+     bind dcc  $lockflag chat *dcc:chat
+     bind dcc  $lockflag chaddr *dcc:chaddr
+     bind dcc  $lockflag bottree *dcc:bottree
+     bind dcc  $lockflag bots *dcc:bots
+     bind dcc  $lockflag botinfo *dcc:botinfo
+     bind dcc  $lockflag botattr *dcc:botattr
+     bind dcc  $lockflag boot *dcc:boot
+     bind dcc  $lockflag banner *dcc:banner
+     bind dcc  $lockflag backup *dcc:backup
+     bind dcc  $lockflag back *dcc:back
+     bind dcc  $lockflag away *dcc:away
+     bind dcc  $lockflag addlog *dcc:addlog
+     bind dcc  $lockflag -user *dcc:-user
+     bind dcc  $lockflag -ignore *dcc:-ignore
+     bind dcc  $lockflag -host *dcc:-host
+     bind dcc  $lockflag -bot *dcc:-bot
+     bind dcc  $lockflag +user *dcc:+user
+     bind dcc  $lockflag +ignore *dcc:+ignore
+     bind dcc  $lockflag +host *dcc:+host
+     bind dcc  $lockflag +bot *dcc:+bot
 
 }
 # -- end lockegg
@@ -1033,7 +1036,18 @@ if {[cfg:get char:nick *] || [cfg:get char:glob *]} {
 # -- coroutine execution
 # -- we can put debug stuff here later, very generic for now
 proc coroexec {args} {
-    coroutine coro_[incr ::coroidx] {*}$args
+    coroutine coro_[incr ::coroidx] coro:wrap {*}$args
+}
+
+# -- run a command procedure, trapping any error it raises.  without this a throw anywhere in a
+# -- command handler leaves the user with no reply at all and only a raw Tcl error in the log --
+# -- which is how a command broken on every single use can go unnoticed.  yield works inside the
+# -- catch, so a handler that suspends and resumes is unaffected.
+proc coro:wrap {args} {
+    if {[catch {{*}$args} error]} {
+        debug 0 "\002coroexec:\002 error in [lindex $args 0]: $error"
+        debug 2 "\002coroexec:\002 args: [lrange $args 1 end]"
+    }
 }
 
 debug 0 "\[@\] Armour: loaded command binds."
@@ -1052,7 +1066,7 @@ namespace eval arm {
 # ------------------------------------------------------------------------------------------------
 
 # -- this revision is used to match the DB revision for use in upgrades and migrations
-set cfg(revision) "2026122201"; # -- YYYYMMDDNN (allows for 100 revisions in a single day)
+set cfg(revision) "2026122202"; # -- YYYYMMDDNN (allows for 100 revisions in a single day)
 set cfg(version) "v5.1-custom";        # -- script version
 #set cfg(version) "v[lindex [exec grep version ./armour/.version] 1]"; # -- script version
 #set cfg(revision) [lindex [exec grep revision ./armour/.version] 1];  # -- YYYYMMDDNN (allows for 100 revisions in a single day)
@@ -10972,7 +10986,8 @@ proc scan:match {chan ltype id method value ipscan nick ident host ip xuser rnam
             elseif {$method eq "chan" && $ltype eq "black"} { break; } \
             elseif {$method eq "regex" && [regexp $value "$nick!$ident@$host/$rname"]} { set match 1; break; } \
             elseif {$method eq "rname"} { set what $rname; set todo 1; } \
-            elseif {$method eq "country" && $ipscan} { 
+            elseif {$method eq "country" && $ipscan && ($ltype eq "white" \
+                    || [cfg:get country:ident $chan] || [string match "~*" $ident])} { 
                 if {$country eq "" || $asn eq ""} { 
                     lassign [geo:ip2data $ip] asn country
                     set what $country
@@ -11497,8 +11512,9 @@ proc pubm:scan:process {nick uhost hand chan text} {
                 # -- wildcard hit!
                 set hit(text) 1
                 debug 1 "pubm:scan: wildcard hit! list value (id: $id) of $value (nick: [join $nick] -- text: $text)"
-                # -- excempt if entry only matches newcomer and user has not newly joined
-                if {[dict get $entries $id onlynew] && $newcomer ne 1} {
+                # -- exempt if entry only matches newcomer and user has not newly joined;
+                # -- cfg(text:newcomer) applies the same restriction to every text entry
+                if {([dict get $entries $id onlynew] || [cfg:get text:newcomer $chan]) && $newcomer ne 1} {
                     set method [dict get $entries $id method]
                     debug 1 "pubm:scan: skipping blacklist entry as onlynew=1 and client is not newcomer (chan: $chan -- id: $id -- method: $method -- value: $value)"
                     set hit(text) 0
@@ -11512,8 +11528,9 @@ proc pubm:scan:process {nick uhost hand chan text} {
                     # -- regex hit!
                     set hit(text) 1
                     debug 1 "pubm:scan: list value (id: $id) hit! match of value: $value (nick: [join $nick] -- text: $text)"
-                    # -- exempt if entry only matches newcomer and user has not newly joined
-                    if {[dict get $entries $id onlynew] && $newcomer ne 1} {
+                    # -- exempt if entry only matches newcomer and user has not newly joined;
+                    # -- cfg(text:newcomer) applies the same restriction to every text entry
+                    if {([dict get $entries $id onlynew] || [cfg:get text:newcomer $chan]) && $newcomer ne 1} {
                         set method [dict get $entries $id method]
                         debug 1 "pubm:scan: skipping blacklist entry as onlynew=1 and client is not newcomer (chan: $chan -- id: $id -- method: $method -- value: $value)"
                         set hit(text) 0
@@ -11836,7 +11853,8 @@ proc check:floodnet {nick uhost hand chan {xuser ""} {rname ""}} {
 
     # -- only do ADAPTIVE detection if the client does not use identd
     # -- otherwise, only do cumulative matching with entry limits that are not 1:1:1
-    if {[string match "~*" $ident]} { set doadaptive 1 } else { set doadaptive 0 }
+    # -- adaptive detection runs for clients with no identd, and only while enabled
+    if {[cfg:get adapt $chan] && [string match "~*" $ident]} { set doadaptive 1 } else { set doadaptive 0 }
         
     debug 3 "check:floodnet: received: nick: [join $nick] -- ident: $ident -- host: $host -- hand: $hand -- chan: $chan -- xuser: $xuser -- rname: $rname"
     

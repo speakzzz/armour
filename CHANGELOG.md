@@ -5,13 +5,77 @@ see the **Security** headings and upgrade promptly.
 
 Every change ships with a `tcltest` suite under `tests/` (run `./tests/run.sh`).
 The suites load the real procedures out of `armour.tcl`, so they fail if the
-code regresses. 387 tests across 33 suites at time of writing.
+code regresses. 412 tests across 34 suites at time of writing.
 
 Releases are listed newest first.
 
 ---
 
 ## Unreleased
+
+Four settings in `armour.conf.sample` were declared and never read, so setting
+them did nothing. All four are now implemented; none needed removing, and in
+three cases the hook the setting wanted was already in the code.
+
+### Fixed
+
+- **`cfg(adapt)` did not switch adaptive floodnet detection off.** Nothing read
+  it, while `adapt:types:join`, `adapt:types:who` and `adapt:rate` all were — so
+  detection was effectively always on and `cfg(adapt) 0` had no effect at all.
+  `check:floodnet` already gated its adaptive half on `$doadaptive`, which was
+  set from the ident test alone, so the switch is a widening of that one
+  condition. Gating the whole procedure would have been wrong: it also handles
+  the manual `joins:secs:hold` entries, which have nothing to do with adaptive
+  detection and must keep working when it is off.
+
+- **`cfg(lockegg:flag)` did not choose the flag for the locked-down eggdrop
+  commands.** The lockegg block is 140 `unbind` statements followed by 122
+  `bind` statements, and every one of the re-binds was a hardcoded `n|-` —
+  owner only, whatever the setting said. The re-binds now use a variable built
+  from the setting, so the egg can be locked to masters rather than owner. The
+  unbinds are deliberately untouched: an `unbind` only matches the flags eggdrop
+  bound the command with, and those differ per command, so flattening them to
+  one flag would silently stop unbinding most of them.
+
+- **`cfg(country:ident)` did not control country scans.** Blacklist entries of
+  type `country` now run only for a client with an unresolved ident unless the
+  setting is on; whitelist entries always run, as the sample documents. The
+  existing `$ipscan` condition is unchanged.
+
+- **`cfg(text:newcomer)` was not a default for anything.** It now defaults the
+  per-entry `onlynew` flag across a channel's text entries, at the two
+  `pubm:scan` sites. The two `scan:match` join-path sites keep the per-entry
+  test, since the setting is scoped to text matching by both its name and its
+  position in the config. The per-entry flag was already fully implemented; only
+  the channel-wide default was missing.
+
+- **A command that threw told nobody.** `coroexec` created the coroutine with no
+  error handling, so an error anywhere in a command handler left the user with no
+  reply whatsoever and only a raw Tcl error in the log. This is how `country`
+  came to be broken on every single use without anyone noticing, and 48 handlers
+  can still be made to throw by an unmatched `{` at the start of a word, because
+  they parse their argument with `[lindex $arg N]` — a Tcl *list* operation on
+  raw user text — rather than `arg:word`. Handlers now run through `coro:wrap`,
+  which catches, logs the failing handler at `debug 0` and its arguments at
+  `debug 2`. `yield` works inside the catch, so a handler that suspends and
+  resumes is unaffected.
+
+### Upgrade notes
+
+- `cfg(adapt) 0` genuinely disables adaptive detection now, which it never did
+  before. The sample default is `1`, so nothing changes unless you had set it
+  to `0` and believed it was taking effect.
+- `cfg(lockegg:flag)` takes effect at load, not on `rehash`, since the binds are
+  created when the script is sourced — use `.restart`. If you set it to anything
+  other than `n`, check the result with `.binds dcc`: a flag mask eggdrop does
+  not recognise would bind nothing, silently.
+- `cfg(country:ident)` defaults to `0`, which now means blacklist `country`
+  entries stop matching clients with a resolved ident. If you rely on country
+  bans applying to everyone, set it to `1`.
+
+---
+
+## Release — revision 2026122201
 
 Command arguments reached the command procedures as Tcl lists rather than as
 text. A list renders with list quoting, so any argument beginning with `#` came
@@ -111,7 +175,7 @@ ways a command can be invoked.
 
 ---
 
-## Release — revision 2026122201
+## Release — revision 2026122200
 
 Further static checks: `cfg:get` names against the settings actually defined,
 procedure call sites against their signatures, `bind` targets against defined
@@ -845,16 +909,6 @@ These remain open as of the Unreleased section above:
 - **TLS certificate verification is not enabled** on any HTTPS connection,
   including the GitHub-based updater. Traffic interception could deliver
   malicious update code. No account required — highest-priority remaining item.
-- **Four config settings in `armour.conf.sample` are never read**, so setting
-  them does nothing: `cfg(adapt)`, documented as the master switch for adaptive
-  floodnet detection — `adapt:types:join`, `adapt:types:who` and `adapt:rate`
-  *are* read, so detection is effectively always on and `cfg(adapt) 0` has no
-  effect; `cfg(lockegg:flag)`, with the lockegg block hardcoding `n|-` across
-  ~40 bind lines; `cfg(country:ident)`; and `cfg(text:newcomer)`, the global
-  default for a newcomer-only text match — the per-entry `onlynew` flag that
-  does the same job per entry is fully implemented. Either implement each or
-  drop it from the sample; removing all four is the zero-risk option.
-
 - **`chanscan` does nothing while a channel's mode is `off`.** The early return
   in the `who` handler sits in the path that also handles `chanscan`'s own `/WHO`
   replies, so the scan is issued and reported but every reply is discarded before

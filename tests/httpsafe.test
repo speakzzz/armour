@@ -1,0 +1,175 @@
+#!/usr/bin/env tclsh
+# ------------------------------------------------------------------------------------------------
+# Armour: HTTP call safety (patch 37)
+#
+# eggdrop is single-threaded, so a synchronous http::geturl with no -timeout blocks the whole bot
+# -- every channel, every command -- until the OS gives up on the connection.  Tcl's default is
+# -timeout 0, meaning wait forever, and nothing here sets a global default: http::config is only
+# ever called with -useragent.  Three classes of fault are checked:
+#
+#   - a catch whose script is DOUBLE-QUOTED rather than braced does not guard the call at all:
+#     the [...] inside is substituted before catch is invoked, so the error escapes.  The three
+#     worldtimeapi calls were written that way and were therefore unguarded, untimed, and cleaned
+#     up a token that may never have been created.
+#   - a synchronous geturl with no -timeout.
+#   - a file that calls geturl more often than cleanup leaks the token and its socket;
+#     packages/libdronebl.tcl never called cleanup at all.
+#
+# Written as invariants over the tree, so a future call site with any of these faults fails too.
+#
+#   Usage:  tclsh tests/httpsafe.test
+# ------------------------------------------------------------------------------------------------
+
+package require tcltest
+namespace import ::tcltest::*
+
+set root [file join [file dirname [info script]] ..]
+proc slurp {path} { set fh [open $path r]; set d [read $fh]; close $fh; return $d }
+
+set files [list [file join $root armour.tcl]]
+foreach pat {plugins/*.tcl plugins/*/*.tcl packages/*.tcl} {
+    foreach f [glob -nocomplain -directory $root $pat] { lappend files $f }
+}
+
+# -- every http::geturl call site, with the flags visible on it (continuation lines joined)
+set calls {}
+foreach f $files {
+    set lines [split [slurp $f] \n]
+    for {set i 0} {$i < [llength $lines]} {incr i} {
+        set l [lindex $lines $i]
+        if {[regexp {^\s*#} $l]} { continue }
+        if {![string match "*http::geturl*" $l]} { continue }
+        if {[regexp {proc\s+http::geturl} $l]} { continue }
+        set blob $l
+        set j $i
+        # -- a trailing backslash continues the call onto the next line, where the flags often
+        # -- live; the pattern must be braced or string match eats the backslash as an escape
+        while {[string match {*\\} [string trimright $blob]] && $j < [llength $lines] - 1} {
+            incr j
+            set blob "[string trimright [string trimright $blob] \\] [lindex $lines $j]"
+        }
+        lappend calls [list [file tail $f] [expr {$i + 1}] $blob $l]
+    }
+}
+
+test calls-found {the suite can see the call sites -- this is not vacuous} -body {
+    global calls
+    expr {[llength $calls] > 20 ? "many" : "only [llength $calls]"}
+} -result many
+
+# ------------------------------------------------------------------------------------------------
+# a double-quoted catch script does not guard what is inside it
+# ------------------------------------------------------------------------------------------------
+
+test quoted-catch-semantics {a quoted catch script is substituted before catch runs} -body {
+    # -- documents why the form below is wrong, rather than asserting on source text
+    proc ::boom {} { error "network failure" }
+    set braced [catch {set t [::boom]} e1]
+    # -- the quoted form lets the error escape, so catching it needs an outer catch
+    set escaped [catch {
+        # -- an UNescaped bracket, as the real call sites had: substituted before catch is invoked
+        eval {catch "set t [::boom]" e2}
+    } outer]
+    list $braced $escaped
+} -result {1 1}
+
+test no-quoted-catch {no catch guards a command substitution with a quoted script} -body {
+    global files
+    set bad {}
+    foreach f $files {
+        set n 0
+        foreach l [split [slurp $f] \n] {
+            incr n
+            if {[regexp {^\s*#} $l]} { continue }
+            if {[regexp {catch\s+"[^"]*\[} $l]} { lappend bad "[file tail $f]:$n" }
+        }
+    }
+    set bad
+} -result {}
+
+# ------------------------------------------------------------------------------------------------
+# synchronous calls must have a timeout
+# ------------------------------------------------------------------------------------------------
+
+test all-calls-timed {every synchronous http::geturl passes -timeout} -body {
+    global calls
+    set bad {}
+    foreach c $calls {
+        lassign $c file line blob
+        # -- a call with -command is asynchronous: it returns at once and cannot block
+        if {[string match "*-command*" $blob]} { continue }
+        if {[string match "*-timeout*" $blob]} { continue }
+        lappend bad "$file:$line"
+    }
+    set bad
+} -result {}
+
+test no-global-timeout-default {http::config is never given a timeout, so each call needs its own} -body {
+    global files
+    set bad {}
+    foreach f $files {
+        foreach l [split [slurp $f] \n] {
+            if {[regexp {^\s*#} $l]} { continue }
+            if {[regexp {http::config[^\n]*-timeout} $l]} { lappend bad [file tail $f] }
+        }
+    }
+    # -- empty is the expected state; this documents the assumption the test above rests on
+    set bad
+} -result {}
+
+test worldtimeapi-fixed {the three worldtimeapi calls are braced, timed, and guard their token} -body {
+    global root
+    set src [slurp [file join $root armour.tcl]]
+    set n [regexp -all {catch \{set tok \[http::geturl http://worldtimeapi\.org[^\n]*-timeout} $src]
+    set guards [regexp -all {if \{\$tok ne ""\} \{ http::cleanup \$tok \}} $src]
+    list $n [expr {$guards >= 3 ? "guarded" : "only $guards guards"}]
+} -result {3 guarded}
+
+# ------------------------------------------------------------------------------------------------
+# tokens must be released
+# ------------------------------------------------------------------------------------------------
+
+test cleanup-not-fewer {no file calls http::geturl more often than http::cleanup} -body {
+    global files
+    set bad {}
+    foreach f $files {
+        set s [slurp $f]
+        # -- http.tcl is the bundled http package itself: its geturl mentions are the implementation
+        if {[file tail $f] eq "http.tcl"} { continue }
+        set g [regexp -all {http::geturl} $s]
+        set c [regexp -all {http::cleanup} $s]
+        if {$g > 0 && $c < $g} { lappend bad "[file tail $f] geturl=$g cleanup=$c" }
+    }
+    set bad
+} -result {}
+
+test libdronebl-cleans-up {libdronebl releases both of its tokens} -body {
+    global root
+    set s [slurp [file join $root packages libdronebl.tcl]]
+    list [regexp -all {http::geturl} $s] [regexp -all {http::cleanup} $s]
+} -result {2 2}
+
+test libdronebl-reads-body-once {classes uses the body it already read, not a second fetch} -body {
+    global root
+    set s [slurp [file join $root packages libdronebl.tcl]]
+    list [expr {[regexp {regexp -linestop -inline -all \{\.\+\} \$data} $s] ? "ok" : "missing"}] \
+         [expr {[regexp {all \{\.\+\} \[::http::data} $s] ? "double-read" : "ok"}]
+} -result {ok ok}
+
+# ------------------------------------------------------------------------------------------------
+# help files: one line-ending style per file
+# ------------------------------------------------------------------------------------------------
+
+test help-line-endings {no help file mixes CRLF and bare LF} -body {
+    global root
+    set bad {}
+    foreach f [glob -nocomplain -directory [file join $root help] *.help] {
+        set fh [open $f rb]; set d [read $fh]; close $fh
+        set crlf [regexp -all "\r\n" $d]
+        set total [regexp -all "\n" $d]
+        if {$crlf > 0 && $crlf < $total} { lappend bad "[file tail $f] ($crlf of $total CRLF)" }
+    }
+    set bad
+} -result {}
+
+cleanupTests
