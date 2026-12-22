@@ -5896,10 +5896,14 @@ proc arm:cmd:exempt {0 1 2 3 {4 ""} {5 ""}} {
     reply $type $target "done."
     
     set exempt [split $exempt]
-    set nick:override([string tolower $exempt]) 1
+    # -- keyed by chan,nick, both lowercased: the readers use a direct [info exists], which is
+    # -- case sensitive, unlike the get:val lookups the other nick-keyed arrays go through
+    set lchan [string tolower $chan]
+    set lexempt [string tolower $exempt]
+    set nick:override($lchan,$lexempt) 1
     
-    # -- unset later
-    timer $mins "catch { unset nick:override([string tolower $exempt]) }"
+    # -- unset later; the key is substituted now, while $lchan and $lexempt are in scope
+    timer $mins "catch { unset nick:override($lchan,$lexempt) }"
     
     # -- create log entry for command use
     set cid [db:get id channels chan $chan]
@@ -9160,7 +9164,7 @@ proc raw:join {nick uhost hand chan} {
     #}
 
     # -- check for manual [temporary] override (from 'exempt' cmd)
-    if {[info exists nick:override($lchan,$snick)] && $exempt eq 0} {
+    if {[info exists nick:override($lchan,$lnick)] && $exempt eq 0} {
         set nick:exempt($lchan,$snick) 1; set exempt 1
         debug 1 "raw:join: $nick!$uhost is exempt from all scans via manual override."
     }
@@ -9190,8 +9194,8 @@ proc raw:join {nick uhost hand chan} {
     # -- send /WHO for further scans
     
     # -- check for manual [temporary] override (from 'exempt' cmd)
-    if {[info exists nick:override($lchan,$snick)]} {
-        unset nick:override($lchan,$snick)
+    if {[info exists nick:override($lchan,$lnick)]} {
+        unset nick:override($lchan,$lnick)
         debug 1 "\002raw:join: $nick!$uhost was exempt from all scans via manual override.. halting. ([runtime $start])\002"
         debug 1 "\002raw:join: ------------------------------------------------------------------------------------\002" 
         scan:cleanup $nick $chan; # -- cleanup tracking data
@@ -11407,7 +11411,7 @@ proc pubm:scan:process {nick uhost hand chan text} {
     }
     
     # -- exempt if overridden from 'exempt' command
-    if {[info exists nick:override($lchan,$nick)]} {
+    if {[info exists nick:override($lchan,$lnick)]} {
         debug 6 "pubm:scan: chan: $chan -- client manually exempted from channel text and lineflood matching ([join $nick]!$uhost)"
         set exempt(type:text) 1; set exempt($nick) 1;
     }
@@ -17873,7 +17877,7 @@ proc pubm:process {nick uhost hand chan text} {
     if {![string match "~*" $ident]} { return; }
     
     # -- exempt if manual override (cmd: exempt)
-    if {[info exists nick:override($nick)]} { return; }
+    if {[info exists nick:override($lchan,$lnick)]} { return; }
     
     # -- check if nick has newly joined (last 20 seconds)
     if {[info exists nick:newjoin($nick)]} { set newcomer 1 } else { set newcomer 0 }

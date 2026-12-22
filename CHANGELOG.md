@@ -5,7 +5,7 @@ see the **Security** headings and upgrade promptly.
 
 Every change ships with a `tcltest` suite under `tests/` (run `./tests/run.sh`).
 The suites load the real procedures out of `armour.tcl`, so they fail if the
-code regresses. 427 tests across 35 suites at time of writing.
+code regresses. 442 tests across 36 suites at time of writing.
 
 Releases are listed newest first.
 
@@ -13,10 +13,37 @@ Releases are listed newest first.
 
 ## Unreleased
 
-Five faults in the channel-scan machinery, and the last-host list that
-`add black last` depends on.
+Five faults in the channel-scan machinery, the last-host list that
+`add black last` depends on, and an `exempt` command that exempted nobody.
 
 ### Fixed
+
+- **`exempt` did not exempt anyone from the join scan — its entire documented
+  purpose.** `help/exempt.help` describes it as adding "a temporary exemption for
+  given nick, to allow them to join the channel without being scanned".
+  `arm:cmd:exempt` stored the override keyed by the nickname alone, while the
+  variable's own comment says `(by chan,nick)` at all four of its declarations,
+  and three of the four readers looked it up that way:
+
+  ```
+  raw:join            nick:override($lchan,$snick)    <- never matched
+  raw:join (clear)    nick:override($lchan,$snick)    <- never matched
+  pubm:scan:process   nick:override($lchan,$nick)     <- never matched
+  pubm:process        nick:override($nick)            <- matched
+  ```
+
+  An exempted client joined, was scanned, and could be kickbanned anyway. Only
+  the channel-text entry point honoured the exemption, which is why the command
+  was not obviously broken: text flooding was exempted, joining was not.
+
+  The case of the nickname mattered too. The other nick-keyed arrays in
+  `raw:join` use `$snick`, the un-lowercased `[split $nick]`, but are read
+  through `get:val`, whose lookup is a case-insensitive regexp. `nick:override`
+  is read with a direct `[info exists]`, which is case sensitive, so the writer's
+  `[string tolower]` had to be matched by the readers. All five sites now use
+  `$lchan,$lnick`, and the expiry timer unsets the key the writer created.
+
+- `help/exempt.help` ended with a stray double quote.
 
 - **`add <chan> black last <N>` was usually working from a near-empty list.**
   `data:lasthosts` was wiped every time it filled: the trim read

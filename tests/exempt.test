@@ -1,0 +1,186 @@
+#!/usr/bin/env tclsh
+# ------------------------------------------------------------------------------------------------
+# Armour: the exempt command's override key (patch 43)
+#
+# help/exempt.help: "adds a temporary exemption for given nick, to allow them to join the channel
+# without being scanned."  It did not do that.  arm:cmd:exempt stored the override keyed by the
+# nickname alone:
+#
+#     set nick:override([string tolower $exempt]) 1
+#
+# while the variable's own comment says "(by chan,nick)" at all four of its declarations, and three
+# of the four readers looked it up that way:
+#
+#     raw:join            nick:override($lchan,$snick)    <- never matched
+#     raw:join (clear)    nick:override($lchan,$snick)    <- never matched
+#     pubm:scan:process   nick:override($lchan,$nick)     <- never matched
+#     pubm:process        nick:override($nick)            <- matched
+#
+# So the join scan -- the command's entire documented purpose -- never saw the exemption: an
+# exempted client joined, was scanned, and could be kickbanned anyway.  Only the channel-text entry
+# point honoured it, which is why the command was not obviously broken.
+#
+# The case of the nickname mattered too.  The other nick-keyed arrays in raw:join use $snick, the
+# un-lowercased [split $nick], but are read through get:val, whose lookup is a case-insensitive
+# regexp.  nick:override is read with a direct [info exists], which is case sensitive, so the
+# writer's [string tolower] had to be matched by the readers.  All five sites now use
+# $lchan,$lnick.
+#
+# Also: help/exempt.help ended with a stray double quote.
+#
+#   Usage:  tclsh tests/exempt.test
+# ------------------------------------------------------------------------------------------------
+
+package require tcltest
+namespace import ::tcltest::*
+
+set root [file join [file dirname [info script]] ..]
+set src  [file join $root armour.tcl]
+if {![file exists $src]} { puts stderr "cannot find $src"; exit 2 }
+proc slurp {path} { set fh [open $path r]; set d [read $fh]; close $fh; return $d }
+
+set text  [slurp $src]
+set lines [split $text \n]
+
+test tree-loaded {the suite can see armour.tcl -- not vacuous} -body {
+    global lines
+    expr {[llength $lines] > 20000 ? "ok" : "only [llength $lines] lines"}
+} -result ok
+
+test override-sites-found {all the nick:override subscripts are visible to the suite} -body {
+    global text
+    expr {[regexp -all {nick:override\(} $text] >= 7 ? "ok" : "only [regexp -all {nick:override\(} $text]"}
+} -result ok
+
+# ------------------------------------------------------------------------------------------------
+# one key convention, used by writer and readers alike
+# ------------------------------------------------------------------------------------------------
+
+test override-key-consistent {every nick:override subscript is $lchan plus a lowercased nick} -body {
+    global lines
+    set bad {}
+    set n 0
+    foreach l $lines {
+        incr n
+        if {[regexp {^\s*#} $l]} { continue }
+        foreach m [regexp -all -inline {nick:override\(([^)]*)\)} $l] {
+            if {[string match "nick:override*" $m]} { continue }
+            if {$m eq {$lchan,$lnick} || $m eq {$lchan,$lexempt}} { continue }
+            lappend bad "line $n: nick:override($m)"
+        }
+    }
+    set bad
+} -result {}
+
+test override-no-nick-only-key {no site keys the override by nickname alone} -body {
+    global text
+    list [expr {[regexp {nick:override\(\[string tolower \$exempt\]\)} $text] ? "writer-nick-only" : "ok"}] \
+         [expr {[regexp {info exists nick:override\(\$nick\)\]} $text] ? "reader-nick-only" : "ok"}]
+} -result {ok ok}
+
+test override-no-unlowercased-nick {no site keys the override by the un-lowercased nick} -body {
+    global text
+    list [expr {[regexp {nick:override\(\$lchan,\$snick\)} $text] ? "snick-remains" : "ok"}] \
+         [expr {[regexp {nick:override\(\$lchan,\$nick\)} $text] ? "nick-remains" : "ok"}]
+} -result {ok ok}
+
+# ------------------------------------------------------------------------------------------------
+# the writer
+# ------------------------------------------------------------------------------------------------
+
+test writer-lowercases-both {arm:cmd:exempt lowercases the channel and the nick} -body {
+    global text
+    list [expr {[regexp {set lchan \[string tolower \$chan\]\s*\n\s*set lexempt \[string tolower \$exempt\]} $text] \
+                ? "ok" : "missing"}] \
+         [expr {[regexp {set nick:override\(\$lchan,\$lexempt\) 1} $text] ? "ok" : "missing"}]
+} -result {ok ok}
+
+test writer-timer-same-key {the expiry timer unsets the key the writer created} -body {
+    global text
+    expr {[regexp {timer \$mins "catch \{ unset nick:override\(\$lchan,\$lexempt\) \}"} $text] ? "ok" : "missing"}
+} -result ok
+
+test timer-key-substituted-now {the timer script is double quoted, so the key bakes in at creation} -body {
+    # -- a braced script would defer substitution to fire time, when neither variable is in scope
+    global text
+    # -- the needle contains an unbalanced brace, so build it rather than writing it literally
+    set ob [format %c 123]
+    set needle "timer \$mins \"catch $ob unset nick:override"
+    expr {[string first $needle $text] >= 0 ? "double-quoted" : "braced-or-missing"}
+} -result double-quoted
+
+test timer-substitution-demonstrated {why the quoting matters} -body {
+    # -- documents the mechanism rather than asserting on source text
+    set lchan "#chan"; set lexempt "someone"
+    set quoted "catch { unset nick:override($lchan,$lexempt) }"
+    set braced {catch { unset nick:override($lchan,$lexempt) }}
+    list [string match "*#chan,someone*" $quoted] [string match "*#chan,someone*" $braced]
+} -result {1 0}
+
+# ------------------------------------------------------------------------------------------------
+# the readers, and the case sensitivity that made lowercasing necessary
+# ------------------------------------------------------------------------------------------------
+
+test readers-use-lnick {the four read sites, and the one unset, all use $lchan,$lnick} -body {
+    global text
+    list [regexp -all {info exists nick:override\(\$lchan,\$lnick\)} $text] \
+         [regexp -all {unset nick:override\(\$lchan,\$lnick\)} $text] \
+         [regexp -all {nick:override\(\$lchan,\$lnick\)} $text]
+} -result {4 1 5}
+
+test lnick-in-scope {each reading procedure sets $lnick before its check} -body {
+    global lines
+    set procs {}
+    set cur ""; set lnick_at -1; set n 0
+    set bad {}
+    foreach l $lines {
+        incr n
+        if {[regexp {^proc\s+(\S+)\s+\{} $l -> p]} { set cur $p; set lnick_at -1 }
+        if {[regexp {^\s*set lnick \[string tolower} $l]} { set lnick_at $n }
+        if {[regexp {nick:override\(\$lchan,\$lnick\)} $l]} {
+            if {$lnick_at < 0} { lappend bad "$cur (line $n): \$lnick not set above" }
+        }
+    }
+    set bad
+} -result {}
+
+test direct-lookup-is-case-sensitive {info exists does not fold case, unlike get:val} -body {
+    # -- the reason the readers had to lowercase as well
+    array set a {}
+    set a([string tolower "#Chan"],[string tolower "SomeNick"]) 1
+    list [info exists a(#Chan,SomeNick)] [info exists a(#chan,somenick)]
+} -result {0 1}
+
+test join-path-covered {the documented purpose -- joining without being scanned -- is wired up} -body {
+    global lines
+    # -- the check must sit inside raw:join, with the exempt-not-already-set condition intact
+    set cur ""; set found 0
+    foreach l $lines {
+        if {[regexp {^proc\s+(\S+)\s+\{} $l -> p]} { set cur $p }
+        if {$cur eq "raw:join" && [regexp {info exists nick:override\(\$lchan,\$lnick\)\] && \$exempt eq 0} $l]} {
+            set found 1
+        }
+    }
+    expr {$found ? "ok" : "missing"}
+} -result ok
+
+# ------------------------------------------------------------------------------------------------
+# help file
+# ------------------------------------------------------------------------------------------------
+
+test help-no-stray-quote {exempt.help does not end with a stray double quote} -body {
+    global root
+    set f [file join $root help exempt.help]
+    if {![file exists $f]} { return "missing" }
+    set fh [open $f rb]; set d [read $fh]; close $fh
+    expr {[string index [string trimright $d "\r\n"] end] eq "\"" ? "stray-quote" : "ok"}
+} -result ok
+
+test help-endings-unchanged {exempt.help keeps one line-ending style} -body {
+    global root
+    set fh [open [file join $root help exempt.help] rb]; set d [read $fh]; close $fh
+    set crlf [regexp -all "\r\n" $d]; set total [regexp -all "\n" $d]
+    expr {$crlf == 0 || $crlf == $total ? "ok" : "mixed ($crlf of $total)"}
+} -result ok
+
+cleanupTests
