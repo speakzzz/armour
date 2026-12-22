@@ -1066,7 +1066,7 @@ namespace eval arm {
 # ------------------------------------------------------------------------------------------------
 
 # -- this revision is used to match the DB revision for use in upgrades and migrations
-set cfg(revision) "2026122202"; # -- YYYYMMDDNN (allows for 100 revisions in a single day)
+set cfg(revision) "2026122203"; # -- YYYYMMDDNN (allows for 100 revisions in a single day)
 set cfg(version) "v5.1-custom";        # -- script version
 #set cfg(version) "v[lindex [exec grep version ./armour/.version] 1]"; # -- script version
 #set cfg(revision) [lindex [exec grep revision ./armour/.version] 1];  # -- YYYYMMDDNN (allows for 100 revisions in a single day)
@@ -9043,8 +9043,9 @@ proc raw:join {nick uhost hand chan} {
             set length [llength [get:val data:lasthosts $lchan]]
             set data:lasthosts($lchan) [linsert [get:val data:lasthosts $lchan] 0 $host]
             # -- keep the list maintained
-            set pos [expr [cfg:get lasthosts $chan] - 1]
-            if {$length >= [cfg:get lasthosts $chan]} { set data:lasthosts($lchan) [lreplace [get:val lasthosts $lchan] $pos $pos] }
+            # -- drop the OLDEST host once the list is full.  the list was just extended by one,
+            # -- so the element to remove is at end, not at the configured limit minus one
+            if {$length >= [cfg:get lasthosts $chan]} { set data:lasthosts($lchan) [lreplace [get:val data:lasthosts $lchan] end end] }
         }
     }
 
@@ -9724,7 +9725,9 @@ proc who {nick chan ident host ip flags xuser rname} {
     set schan [split $chan]
     set lchan [string tolower $chan];               # -- make channel safe for arrays
 
-    if {$mode eq "off" || $mode eq ""} { return; }; # -- TODO: don't halt if chanscan in progress
+    # -- a channel whose mode is off is not scanned on join, but a chanscan asked for by hand
+    # -- must still be honoured: its /WHO replies arrive here too
+    if {($mode eq "off" || $mode eq "") && ![info exists scan:full($lchan,state)]} { return; }
     
     if {$mode eq "secure"} {
         if {![regexp -- {<} $flags]} { return; }; # -- ignore anyone not hidden during secure mode
@@ -9777,7 +9780,7 @@ proc who {nick chan ident host ip flags xuser rname} {
     if {![info exists scan:list(who,$lchan)]} { set scan:list(who,$lchan) [list] }
     lappend scan:list(who,$lchan) $nick
     if {$nick ni [get:val scan:list leave,$lchan]} {
-        if {[info exists scan:full($chan,state)]} { set full 1 } else { set full 0 }
+        if {[info exists scan:full($lchan,state)]} { set full 1 } else { set full 0 }
         debug 3 "who: appending to scan:list(data,$lchan): nick: $nick -- chan -- $chan -- full: $full -- clicks: $start -- ident: $ident -- ip: $ip -- host: $host -- xuser: $xuser -- rname: [join $rname]"
         lappend scan:list(nicks,$lchan) $nick
         lappend scan:list(data,$lchan) "[list $nick] $chan $full $start $ident $ip $host $xuser [list [join [join $rname]]]"
@@ -9922,7 +9925,7 @@ proc raw:endofwho {server cmd text} {
     if {[string index $mask 0] eq "#"} {
         set chan $mask
         set lchan [string tolower $mask];
-        if {[info exists scan:full($mask,state)]} {
+        if {[info exists scan:full($lchan,state)]} {
             # -- it was a full chanscan
             debug 1 "raw:endofwho: ending full channel scan: $chan"
             set type [get:val scan:full $lchan,type]
@@ -10529,7 +10532,7 @@ proc scan {nick chan full clicks ident ip host xuser rname} {
     dict set nickdata $lnick ip $ip
 
     # -- is full channel scan underway?
-    if {$full} { incr scan:full(count,$lchan) }
+    if {$full} { incr scan:full($lchan,count) }
        
     if {$xuser eq 0} {  debug 2 "scan: scanning: $nuhr (not logged in)"; set auth 0; } \
     else { debug 2 "scan: scanning: $nuhr (xuser: $xuser)"; set auth 1 }

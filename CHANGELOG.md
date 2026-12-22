@@ -5,13 +5,59 @@ see the **Security** headings and upgrade promptly.
 
 Every change ships with a `tcltest` suite under `tests/` (run `./tests/run.sh`).
 The suites load the real procedures out of `armour.tcl`, so they fail if the
-code regresses. 412 tests across 34 suites at time of writing.
+code regresses. 427 tests across 35 suites at time of writing.
 
 Releases are listed newest first.
 
 ---
 
 ## Unreleased
+
+Five faults in the channel-scan machinery, and the last-host list that
+`add black last` depends on.
+
+### Fixed
+
+- **`add <chan> black last <N>` was usually working from a near-empty list.**
+  `data:lasthosts` was wiped every time it filled: the trim read
+  `[get:val lasthosts $lchan]` while every other line in the block reads
+  `data:lasthosts`, so `get:val` found no such array, returned `""`, and
+  `lreplace "" N N` is `""` — replacing the whole list with nothing. With
+  `cfg(lasthosts) 5` the list sawtoothed 1,2,3,4,5,0,1,2…, so the command would
+  act on two or three hosts, or report none in memory at all. That is the command
+  you reach for mid-floodnet, which is the worst moment for it to be two-thirds
+  empty.
+
+  Correcting the array name alone was not enough. `$pos` was the configured limit
+  minus one, but the list had just been extended by one, so the element to drop
+  sits at `end`. As written it kept the very first host forever and dropped the
+  second-oldest in its place: `h9 h8 h7 h6 h1` rather than `h9 h8 h7 h6 h5`.
+
+- **`chanscan` did nothing while a channel's mode was `off`.** `who` returned
+  early on that mode, and a manual chanscan sends its own `/WHO` whose replies
+  arrive at the same handler — so the scan was issued and reported but every
+  reply discarded before matching, while `mod.help` advertised that manual scans
+  still worked. The guard now yields when a scan is in progress and still skips
+  ordinary joins. Resolves the `TODO: don't halt if chanscan in progress` that
+  sat on that line.
+
+- **Every chanscan reported "scanned 0 users".** The per-user counter was
+  incremented as `scan:full(count,$lchan)` while both its initialiser and its
+  reader use `scan:full($lchan,count)`, so the figure reported at the end was
+  always the initial zero — and the stray key survived the `$lchan,*` cleanup
+  glob, leaving one per channel behind for the life of the process.
+
+- **A channel with an uppercase letter in its name never registered as a full
+  scan.** `scan:full` is written with the lowercased channel but was read with
+  the channel as the server gave it, at both `who` and `raw:endofwho`.
+
+### Upgrade notes
+
+- `chanscan` on a channel whose mode is `off` now actually scans. If you have
+  been running it on `off` channels and seeing no bans, expect it to act this
+  time.
+
+---
 
 Four settings in `armour.conf.sample` were declared and never read, so setting
 them did nothing. All four are now implemented; none needed removing, and in
@@ -909,13 +955,6 @@ These remain open as of the Unreleased section above:
 - **TLS certificate verification is not enabled** on any HTTPS connection,
   including the GitHub-based updater. Traffic interception could deliver
   malicious update code. No account required — highest-priority remaining item.
-- **`chanscan` does nothing while a channel's mode is `off`.** The early return
-  in the `who` handler sits in the path that also handles `chanscan`'s own `/WHO`
-  replies, so the scan is issued and reported but every reply is discarded before
-  matching. The line carries its own acknowledgement —
-  `# -- TODO: don't halt if chanscan in progress` — and `mod.help` describes the
-  intended behaviour ("manual scans still permitted"), not the current one.
-
 - **Nothing re-scans a channel on a timer.** A newly added blacklist entry
   catches everyone joining from that moment, but clients already present are only
   matched when `chanscan` is run by hand; it has no caller but the command

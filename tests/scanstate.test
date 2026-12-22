@@ -1,0 +1,194 @@
+#!/usr/bin/env tclsh
+# ------------------------------------------------------------------------------------------------
+# Armour: last-host tracking and the chanscan state keys (patch 42)
+#
+#   - data:lasthosts, the list behind `add <chan> black last <N>`, was wiped every time it filled.
+#     The trim read [get:val lasthosts $lchan] while every other line in the block reads
+#     data:lasthosts, so get:val found no such array, returned "", and lreplace "" N N is "" --
+#     replacing the whole list with nothing.  With cfg(lasthosts) 5 the list sawtoothed 1,2,3,4,5,
+#     0,1,2..., so `add black last 5` would often find two or three hosts, or none at all.
+#     Fixing the name alone was not enough: $pos was the configured limit minus one, but the list
+#     had just been extended by one, so the element to drop sits at end.  As written it kept the
+#     very first host forever and dropped the second-oldest instead.
+#
+#   - who returned early whenever a channel's operational mode was off.  A chanscan asked for by
+#     hand sends its own /WHO, whose replies arrive at the same handler, so the scan was issued and
+#     reported but every reply discarded before matching -- while mod.help advertised that manual
+#     scans still worked.  The line carried its own `TODO: don't halt if chanscan in progress`.
+#
+#   - scan:full is written with the lowercased channel ($lchan) but was read with the channel as
+#     the server gave it, at two sites, so any channel with an uppercase letter in its name failed
+#     to register as a full scan.  And the per-user counter was incremented as
+#     scan:full(count,$lchan) while both its initialiser and its reader use scan:full($lchan,count),
+#     so every chanscan reported "scanned 0 users" and the stray key survived the cleanup glob.
+#
+#   Usage:  tclsh tests/scanstate.test
+# ------------------------------------------------------------------------------------------------
+
+package require tcltest
+namespace import ::tcltest::*
+
+set root [file join [file dirname [info script]] ..]
+set src  [file join $root armour.tcl]
+if {![file exists $src]} { puts stderr "cannot find $src"; exit 2 }
+proc slurp {path} { set fh [open $path r]; set d [read $fh]; close $fh; return $d }
+
+set text  [slurp $src]
+set lines [split $text \n]
+
+test tree-loaded {the suite can see armour.tcl -- not vacuous} -body {
+    global lines
+    expr {[llength $lines] > 20000 ? "ok" : "only [llength $lines] lines"}
+} -result ok
+
+# ------------------------------------------------------------------------------------------------
+# data:lasthosts -- a rolling window of the last N hosts
+# ------------------------------------------------------------------------------------------------
+
+test lasthosts-array-name {the trim reads the array it writes} -body {
+    global text
+    list [expr {[regexp {lreplace \[get:val lasthosts \$lchan\]} $text] ? "wrong-array-still-there" : "ok"}] \
+         [expr {[regexp {set data:lasthosts\(\$lchan\) \[lreplace \[get:val data:lasthosts \$lchan\]} $text] \
+                ? "ok" : "missing"}]
+} -result {ok ok}
+
+test lasthosts-drops-oldest {the trim removes the element at end, not at limit-1} -body {
+    global text
+    list [expr {[regexp {\[lreplace \[get:val data:lasthosts \$lchan\] end end\]} $text] ? "ok" : "missing"}] \
+         [expr {[regexp {set pos \[expr \[cfg:get lasthosts \$chan\] - 1\]} $text] ? "dead-pos-remains" : "ok"}]
+} -result {ok ok}
+
+test lasthosts-wipe-demonstrated {reading the wrong array replaces the list with nothing} -body {
+    # -- documents the defect rather than asserting on source text
+    set L {a b c d e}
+    # -- get:val on an array that does not exist returns ""
+    set missing ""
+    list [llength $L] [llength [lreplace $missing 4 4]]
+} -result {5 0}
+
+test lasthosts-rolls-correctly {end-end trimming yields a true window of the last N} -body {
+    set limit 5
+    set L {}
+    foreach host {h1 h2 h3 h4 h5 h6 h7 h8 h9} {
+        if {[lsearch -exact $L $host] != -1} continue
+        set length [llength $L]
+        set L [linsert $L 0 $host]
+        if {$length >= $limit} { set L [lreplace $L end end] }
+    }
+    set L
+} -result {h9 h8 h7 h6 h5}
+
+test lasthosts-old-index-stuck {the old index kept the first host forever} -body {
+    # -- why fixing the array name alone was not enough
+    set limit 5
+    set L {}
+    foreach host {h1 h2 h3 h4 h5 h6 h7 h8 h9} {
+        if {[lsearch -exact $L $host] != -1} continue
+        set length [llength $L]
+        set L [linsert $L 0 $host]
+        if {$length >= $limit} { set L [lreplace $L [expr {$limit - 1}] [expr {$limit - 1}]] }
+    }
+    # -- h1 never leaves and h5 was dropped in its place
+    list [lindex $L end] [expr {[lsearch -exact $L h5] >= 0 ? "h5-kept" : "h5-dropped"}]
+} -result {h1 h5-dropped}
+
+# ------------------------------------------------------------------------------------------------
+# a manual chanscan must survive a channel whose mode is off
+# ------------------------------------------------------------------------------------------------
+
+test chanscan-survives-mode-off {the early return yields to a scan in progress} -body {
+    global text
+    list [expr {[regexp {\(\$mode eq "off" \|\| \$mode eq ""\) && !\[info exists scan:full\(\$lchan,state\)\]} $text] \
+                ? "ok" : "missing"}] \
+         [expr {[regexp {if \{\$mode eq "off" \|\| \$mode eq ""\} \{ return; \}} $text] ? "bare-return-remains" : "ok"}]
+} -result {ok ok}
+
+test chanscan-todo-resolved {the TODO that flagged this is gone} -body {
+    global text
+    expr {[string first "TODO: don't halt if chanscan in progress" $text] >= 0 ? "todo-remains" : "ok"}
+} -result ok
+
+test mode-off-still-skips-joins {an ordinary join is still skipped when the mode is off} -body {
+    # -- the guard must only yield when a scan is actually underway
+    set out {}
+    foreach {mode scanning} {off 0  off 1  on 0  on 1  {} 0  {} 1} {
+        set skip [expr {($mode eq "off" || $mode eq "") && !$scanning}]
+        lappend out "[expr {$mode eq "" ? {(empty)} : $mode}]/$scanning=$skip"
+    }
+    set out
+} -result {off/0=1 off/1=0 on/0=0 on/1=0 (empty)/0=1 (empty)/1=0}
+
+test lchan-set-before-guard {$lchan exists before the guard that now uses it} -body {
+    global lines
+    set set_at -1; set guard_at -1; set n 0
+    foreach l $lines {
+        incr n
+        if {$set_at < 0 && [regexp {^\s*set lchan \[string tolower \$chan\];} $l]} { set set_at $n }
+        if {$guard_at < 0 && [regexp {scan:full\(\$lchan,state\)\]\} \{ return; \}} $l]} { set guard_at $n }
+    }
+    expr {$set_at > 0 && $guard_at > $set_at ? "ok" : "set $set_at guard $guard_at"}
+} -result ok
+
+# ------------------------------------------------------------------------------------------------
+# scan:full keys: one convention, written and read
+# ------------------------------------------------------------------------------------------------
+
+test scanfull-keys-consistent {every scan:full subscript uses $lchan as its channel part} -body {
+    global lines
+    set bad {}
+    set n 0
+    foreach l $lines {
+        incr n
+        if {[regexp {^\s*#} $l]} { continue }
+        foreach m [regexp -all -inline {scan:full\(([^)]*)\)} $l] {
+            if {[string match "scan:full*" $m]} { continue }
+            # -- the cleanup loops index by their own loop variable, which is already $lchan-scoped
+            if {$m eq {$i}} { continue }
+            # -- the channel part must be $lchan, whichever position it sits in
+            if {![string match {*$lchan*} $m]} { lappend bad "line $n: scan:full($m)" }
+        }
+    }
+    set bad
+} -result {}
+
+test scanfull-count-key {the counter is incremented under the key its reader uses} -body {
+    global text
+    list [expr {[regexp {incr scan:full\(\$lchan,count\)} $text] ? "ok" : "missing"}] \
+         [expr {[regexp {incr scan:full\(count,\$lchan\)} $text] ? "reversed-key-remains" : "ok"}] \
+         [expr {[regexp {set scan:full\(\$lchan,count\) 0} $text] ? "ok" : "init-missing"}] \
+         [expr {[regexp {get:val scan:full \$lchan,count} $text] ? "ok" : "read-missing"}]
+} -result {ok ok ok ok}
+
+test scanfull-count-demonstrated {a reversed key leaves the reported count at its initial value} -body {
+    array set sf {}
+    set lchan "#chan"
+    set sf($lchan,count) 0
+    # -- as written: the increment lands on a different key
+    for {set i 0} {$i < 7} {incr i} { incr sf(count,$lchan) }
+    set reported $sf($lchan,count)
+    # -- and with the key corrected
+    array unset sf; array set sf {}
+    set sf($lchan,count) 0
+    for {set i 0} {$i < 7} {incr i} { incr sf($lchan,count) }
+    list $reported $sf($lchan,count)
+} -result {0 7}
+
+test scanfull-cleanup-covers-count {the cleanup glob removes the counter too} -body {
+    # -- the cleanup is [array names scan:full "$lchan,*"]; a count,$lchan key would survive it
+    array set sf {}
+    set lchan "#chan"
+    foreach k [list $lchan,state $lchan,count $lchan,type] { set sf($k) 1 }
+    foreach i [array names sf "$lchan,*"] { unset sf($i) }
+    array names sf
+} -result {}
+
+test scanfull-case-independence {a mixed-case channel registers as a full scan} -body {
+    # -- chanscan stores under the lowercased name; the handler must look it up the same way
+    array set sf {}
+    set chan "#Netherlands"
+    set lchan [string tolower $chan]
+    set sf($lchan,state) 1
+    list [info exists sf($chan,state)] [info exists sf($lchan,state)]
+} -result {0 1}
+
+cleanupTests
