@@ -5,13 +5,177 @@ see the **Security** headings and upgrade promptly.
 
 Every change ships with a `tcltest` suite under `tests/` (run `./tests/run.sh`).
 The suites load the real procedures out of `armour.tcl`, so they fail if the
-code regresses. 352 tests across 31 suites at time of writing.
+code regresses. 412 tests across 34 suites at time of writing.
 
 Releases are listed newest first.
 
 ---
 
 ## Unreleased
+
+Four settings in `armour.conf.sample` were declared and never read, so setting
+them did nothing. All four are now implemented; none needed removing, and in
+three cases the hook the setting wanted was already in the code.
+
+### Fixed
+
+- **`cfg(adapt)` did not switch adaptive floodnet detection off.** Nothing read
+  it, while `adapt:types:join`, `adapt:types:who` and `adapt:rate` all were — so
+  detection was effectively always on and `cfg(adapt) 0` had no effect at all.
+  `check:floodnet` already gated its adaptive half on `$doadaptive`, which was
+  set from the ident test alone, so the switch is a widening of that one
+  condition. Gating the whole procedure would have been wrong: it also handles
+  the manual `joins:secs:hold` entries, which have nothing to do with adaptive
+  detection and must keep working when it is off.
+
+- **`cfg(lockegg:flag)` did not choose the flag for the locked-down eggdrop
+  commands.** The lockegg block is 140 `unbind` statements followed by 122
+  `bind` statements, and every one of the re-binds was a hardcoded `n|-` —
+  owner only, whatever the setting said. The re-binds now use a variable built
+  from the setting, so the egg can be locked to masters rather than owner. The
+  unbinds are deliberately untouched: an `unbind` only matches the flags eggdrop
+  bound the command with, and those differ per command, so flattening them to
+  one flag would silently stop unbinding most of them.
+
+- **`cfg(country:ident)` did not control country scans.** Blacklist entries of
+  type `country` now run only for a client with an unresolved ident unless the
+  setting is on; whitelist entries always run, as the sample documents. The
+  existing `$ipscan` condition is unchanged.
+
+- **`cfg(text:newcomer)` was not a default for anything.** It now defaults the
+  per-entry `onlynew` flag across a channel's text entries, at the two
+  `pubm:scan` sites. The two `scan:match` join-path sites keep the per-entry
+  test, since the setting is scoped to text matching by both its name and its
+  position in the config. The per-entry flag was already fully implemented; only
+  the channel-wide default was missing.
+
+- **A command that threw told nobody.** `coroexec` created the coroutine with no
+  error handling, so an error anywhere in a command handler left the user with no
+  reply whatsoever and only a raw Tcl error in the log. This is how `country`
+  came to be broken on every single use without anyone noticing, and 48 handlers
+  can still be made to throw by an unmatched `{` at the start of a word, because
+  they parse their argument with `[lindex $arg N]` — a Tcl *list* operation on
+  raw user text — rather than `arg:word`. Handlers now run through `coro:wrap`,
+  which catches, logs the failing handler at `debug 0` and its arguments at
+  `debug 2`. `yield` works inside the catch, so a handler that suspends and
+  resumes is unaffected.
+
+### Upgrade notes
+
+- `cfg(adapt) 0` genuinely disables adaptive detection now, which it never did
+  before. The sample default is `1`, so nothing changes unless you had set it
+  to `0` and believed it was taking effect.
+- `cfg(lockegg:flag)` takes effect at load, not on `rehash`, since the binds are
+  created when the script is sourced — use `.restart`. If you set it to anything
+  other than `n`, check the result with `.binds dcc`: a flag mask eggdrop does
+  not recognise would bind nothing, silently.
+- `cfg(country:ident)` defaults to `0`, which now means blacklist `country`
+  entries stop matching clients with a resolved ident. If you rely on country
+  bans applying to everyone, set it to `1`.
+
+---
+
+## Release — revision 2026122201
+
+Command arguments reached the command procedures as Tcl lists rather than as
+text. A list renders with list quoting, so any argument beginning with `#` came
+back brace-wrapped — breaking the optional channel argument on three of the five
+ways a command can be invoked.
+
+### Fixed
+
+- **Every `?chan?` argument was broken over `/msg`, the `c <cmd>` prefix form,
+  and the nickname and `*` prefixes.** Five dispatch sites passed the argument
+  on as a Tcl list: `userdb:pub:cmd` (`set a [lrange [split $a] 1 end]`), the
+  per-command `msg` dispatcher (`[split $a]`), and four sites in
+  `arm:pubm:binds` (`[lrange [split $text] N end]`). `#` is special at the start
+  of a list element, so `#netherlands` arrived as `{#netherlands}`. Commands that
+  read their argument as text through `arg:word` saw the braces, the `ischan`
+  branch never fired, and the channel was consumed as the next positional
+  argument:
+
+  ```
+  c mod #netherlands 383 onlynew on
+  (error): no such entry exists (id: {#netherlands})
+  ```
+
+  Commands reading their argument with `[lindex $arg N]` — `add` among them —
+  were unaffected, because list indexing unwraps the very quoting the dispatcher
+  added. That is why some channel arguments worked and others did not, depending
+  on the command and the prefix form used. The glued-prefix form (`cmod #chan`)
+  and DCC always passed the argument through untouched and were never affected.
+  All five sites now pass text via `arg:tail`; `arm:pubm:binds` keeps the line
+  verbatim in `otext`, since it reassigns `text` to a list before those
+  dispatches run.
+
+- **A text blacklist entry could not hold a phrase.** `add` reads its value as
+  one whitespace-free word, so everything after the first chunk became the
+  reason — which is a structural problem for the one match type whose purpose is
+  matching phrases. A double-quoted value is now pulled out before parsing, as
+  the `-unban` flag already was, and the extraction deliberately precedes the
+  `-unban` block because that block re-joins the argument on whitespace. The
+  command log records the line as typed.
+
+- **A pattern value became one entry per word.** `arm:cmd:add` set its iteration
+  variable with `set loop $value` for the `regex`, `rname` and `text` methods,
+  then ran `foreach tvalue $loop`. Tcl parses a bare string as a list, so a value
+  containing whitespace was iterated word by word:
+
+  ```
+  c add #chan black text "reach me on" ban spam
+  added text blacklist entry (id: 387 -- value: reach ...)
+  added text blacklist entry (id: 388 -- value: me ...)
+  added text blacklist entry (id: 389 -- value: on ...)
+  ```
+
+  Latent for as long as every value was a single word, which iterates once and
+  hides the fault; quoting made it reachable. `[list $value]` makes the intent
+  explicit. The comma-separated form for the other methods is unchanged.
+
+- **Every upgrade that introduced a config setting raised a false alarm.**
+  `update:config` read each setting with `cfg:get` *before* testing
+  `[info exists cfg($var)]`, and `cfg:get` announces
+  `(!CONFIG ERROR!) -- setting not found` to the report channel for a setting it
+  cannot find. So a genuinely new setting produced a config error on the line
+  immediately before the code that handled it correctly:
+
+  ```
+  info: check 1 new config setting (weather:geo:key)
+  Armour: config error -- setting not found: cfg(weather:geo:key)
+  ```
+
+  The setting was written to the rebuilt config regardless; the notice was pure
+  noise. The lookup now happens only for a setting that exists.
+
+- **Five unguarded `putlog` calls in `check:floodnet`**, which runs on every
+  join, once per adapt type — a steady stream into the partyline and the log on
+  any busy channel. Converted to `debug 4`, matching the lines around them.
+
+- `help/mod.help` omitted `onlynew`, `continue` and `ircbl` from its usage line,
+  so `help mod` could not tell you the newcomer restriction exists, and
+  misspelled `onlykick` as `onolykick`. `help/add.help` excluded `text` entries
+  from `?joins:secs:hold?`, which the gate at `armour.tcl:7148` allows — its own
+  error message reads "host, regex, and text blacklist types".
+
+### Upgrade notes
+
+- The two help-file edits ship as `apply-help-39.py` rather than inside the
+  patch, because help-file line endings vary between checkouts and `patch`
+  refuses a hunk whose endings differ from the target. The script replaces at
+  byte level and leaves each file's endings exactly as it found them; it refuses
+  as a whole if any target line is missing, and is safe to re-run.
+- `filecount` in `.version` is unchanged — the new suites live under `tests/`,
+  which is not tracked.
+- A text blacklist value containing spaces must be quoted:
+  `add #chan black text "reach me on" ban spam`. Unquoted values behave exactly
+  as before.
+- After upgrading, confirm with `c mod #chan <id> onlynew on` and
+  `c add #chan black text "reach me on" ban spam` — the first should no longer
+  report `no such entry exists`, and the second should create one entry.
+
+---
+
+## Release — revision 2026122200
 
 Further static checks: `cfg:get` names against the settings actually defined,
 procedure call sites against their signatures, `bind` targets against defined
@@ -745,6 +909,29 @@ These remain open as of the Unreleased section above:
 - **TLS certificate verification is not enabled** on any HTTPS connection,
   including the GitHub-based updater. Traffic interception could deliver
   malicious update code. No account required — highest-priority remaining item.
+- **`chanscan` does nothing while a channel's mode is `off`.** The early return
+  in the `who` handler sits in the path that also handles `chanscan`'s own `/WHO`
+  replies, so the scan is issued and reported but every reply is discarded before
+  matching. The line carries its own acknowledgement —
+  `# -- TODO: don't halt if chanscan in progress` — and `mod.help` describes the
+  intended behaviour ("manual scans still permitted"), not the current one.
+
+- **Nothing re-scans a channel on a timer.** A newly added blacklist entry
+  catches everyone joining from that moment, but clients already present are only
+  matched when `chanscan` is run by hand; it has no caller but the command
+  handler. Reusing `chanscan` on a timer would be the wrong fix — it re-issues a
+  full `/WHO` and repeats a DNSBL lookup and a port scan per client per pass, for
+  people who have not changed. A narrower sweep matching known clients against
+  blacklist entries only, from the existing WHO data, costs nothing worth
+  measuring.
+
+- **Every command logs its channel twice** when one is named explicitly:
+  `set log "$chan [string trim $arg]"` appears at 33 sites and `$arg` is never
+  stripped of the channel argument, giving `add #chan #chan black text …`.
+  Cosmetic, and invisible before the dispatcher fix, since `c <cmd> #chan` never
+  resolved a channel at all. Fixing it means touching 33 lines or changing what
+  `$arg` holds after the channel is parsed.
+
 - Most SQL is still built by string interpolation; `db:qbind` exists and the
   count is ratcheted, but the bulk of the migration is outstanding.
 - Updates have no signature/checksum verification.

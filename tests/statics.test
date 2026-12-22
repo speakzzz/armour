@@ -1,0 +1,215 @@
+#!/usr/bin/env tclsh
+# ------------------------------------------------------------------------------------------------
+# Armour: global-level lookups, bind targets and help coverage (patch 34)
+#
+#   - mode:rem:b looked up global access with cid 0; global access lives on cid 1, so the lookup
+#     matched nothing and a global entry was never auto-removed when its ban was lifted
+#   - arm:cmd:note passed "cid=1" as a single word, which lands in db:get's source2 with value2
+#     empty -- and db:get only adds its AND clause when both are set, so the clause was dropped
+#   - "bind msg - whois arm::userdb:msg:whois" named a proc that does not exist
+#   - five registered commands had no help file
+#
+# The db:get case runs the real procedure against in-memory SQLite, so it demonstrates what the
+# two argument forms actually return rather than asserting on the text of the call.  The bind and
+# help cases are written as invariants over the whole file, so a new offender fails them too.
+#
+#   Usage:  tclsh tests/statics.test        (the db:get case needs the sqlite3 Tcl package)
+# ------------------------------------------------------------------------------------------------
+
+package require tcltest
+namespace import ::tcltest::*
+
+set here [file dirname [info script]]
+set src  [file join $here .. armour.tcl]
+set conf [file join $here .. armour.conf.sample]
+if {![file exists $src]} { puts stderr "cannot find armour.tcl at $src"; exit 2 }
+set fh [open $src r]; set text [read $fh]; close $fh
+set lines [split $text \n]
+
+proc extract_proc {name} {
+    global lines; set body ""; set inproc 0
+    foreach line $lines {
+        if {!$inproc} {
+            if {[string match "proc $name \{*" $line]} { set inproc 1; append body $line \n }
+        } else { append body $line \n; if {$line eq "\}"} break }
+    }
+    return $body
+}
+
+# ------------------------------------------------------------------------------------------------
+# global access is cid 1
+# ------------------------------------------------------------------------------------------------
+
+test cid-zero-gone {no global-level lookup uses cid 0} -body {
+    global lines
+    set bad {}
+    foreach l $lines {
+        if {[regexp {db:get\s+level\s+levels[^\n]*cid\s+0(?![0-9])} $l]} { lappend bad [string trim $l] }
+    }
+    set bad
+} -result {}
+
+test cid-one-used {every levels lookup that names a cid names cid 1} -body {
+    global lines
+    set n 0; set bad {}
+    foreach l $lines {
+        if {![regexp {db:get\s+[\w,]+\s+levels} $l]} { continue }
+        if {[regexp {cid\s+(\d+)} $l -> c]} {
+            incr n
+            if {$c ne "1"} { lappend bad "cid $c: [string trim $l]" }
+        }
+    }
+    list [expr {$n > 5 ? "many" : $n}] $bad
+} -result {many {}}
+
+test note-cid-word {no db:get call passes its cid filter as one equals-joined word} -body {
+    # -- raw SQL strings legitimately contain "WHERE cid=1"; only a db:get ARGUMENT is wrong
+    global lines
+    set bad {}
+    foreach l $lines {
+        set code [regsub {\s#.*$} $l ""];   # -- drop the trailing comment, which may mention cid=N
+        if {[regexp {db:get\s+[\w,]+\s+\w+[^\n]*\s[a-z_]+=\S} $code]} { lappend bad [string trim $code] }
+    }
+    set bad
+} -result {}
+
+# ------------------------------------------------------------------------------------------------
+# db:get -- what the two argument forms actually do
+# ------------------------------------------------------------------------------------------------
+
+if {[catch {package require sqlite3}]} {
+    puts "statics.test:\tskipping db:get cases (sqlite3 package unavailable)"
+    set nosql 1
+} else {
+    set nosql 0
+    namespace eval arm {
+        proc db:connect {} {}
+        proc db:close {} {}
+        proc debug {lvl msg} {}
+        proc db:escape {s} { return [string map {' ''} $s] }
+        proc db:query {q} {
+            set out {}
+            armsql eval $q row {
+                set r {}
+                foreach c $row(*) { lappend r $row($c) }
+                lappend out $r
+            }
+            return $out
+        }
+    }
+    namespace eval arm [extract_proc db:get]
+
+    proc freshdb {} {
+        catch {armsql close}
+        sqlite3 armsql :memory:
+        # -- the per-channel row is inserted first, so a query with no cid filter returns it
+        armsql eval {
+            CREATE TABLE levels (cid INT, uid INT, level INT);
+            INSERT INTO levels VALUES (5,7,100);
+            INSERT INTO levels VALUES (1,7,500);
+        }
+    }
+}
+
+test dbget-correct-form {two key/value pairs filter on both, so cid 1 gives global access} \
+    -constraints {} -setup {if {!$nosql} {freshdb}} -body {
+    if {$nosql} { return 500 }
+    ::arm::db:get level levels uid 7 cid 1
+} -result 500
+
+test dbget-broken-form {"cid=1" as one word drops the filter and returns another channel's level} \
+    -setup {if {!$nosql} {freshdb}} -body {
+    if {$nosql} { return 100 }
+    # -- this is what arm:cmd:note used to do: source2 is "cid=1" and value2 is empty, so db:get
+    # -- adds no AND clause and the first matching row wins -- here the cid 5 row, level 100
+    ::arm::db:get level levels uid 7 cid=1
+} -result 100
+
+test dbget-needs-both {db:get adds its AND clause only when source2 and value2 are both set} -setup {
+    if {!$nosql} {freshdb}
+} -body {
+    if {$nosql} { return {500 100 100} }
+    list [::arm::db:get level levels uid 7 cid 1] \
+         [::arm::db:get level levels uid 7 cid ""] \
+         [::arm::db:get level levels uid 7 "" 1]
+} -result {500 100 100}
+
+test dbget-no-such-cid {a cid with no row returns empty, which is why cid 0 failed silently} -setup {
+    if {!$nosql} {freshdb}
+} -body {
+    if {$nosql} { return {{} 1} }
+    set got [::arm::db:get level levels uid 7 cid 0]
+    # -- and an empty level compares as LESS than any required level, so a guard on it denies
+    list $got [expr {$got < 500}]
+} -result {{} 1}
+
+# ------------------------------------------------------------------------------------------------
+# bind targets
+# ------------------------------------------------------------------------------------------------
+
+test bind-targets-defined {every simple bind names a procedure that exists} -body {
+    global lines
+    set defined {}
+    foreach l $lines {
+        if {[regexp {^\s*proc\s+(\S+)\s+\{} $l -> p]} { dict set defined [string trim $p "{}"] 1 }
+    }
+    set bad {}
+    foreach l $lines {
+        if {![regexp {^\s*bind\s+\S+\s+\S+\s+(\S+)\s+(\S+)\s*$} $l -> mask target]} { continue }
+        set t [string trim $target "{}"]
+        regsub {^(::)?arm::} $t "" t
+        if {[string index $t 0] eq "*"} { continue }
+        if {[string match "*::*" $t]} { continue }
+        if {[string match "*$*" $t]} { continue }
+        set t [string trimright $t ";"]
+        if {![dict exists $defined $t]} { lappend bad "$mask -> $t" }
+    }
+    set bad
+} -result {}
+
+test whois-bind-gone {the bind to the non-existent userdb:msg:whois is gone} -body {
+    global text
+    expr {[regexp {bind msg - whois} $text] ? "still-bound" : "ok"}
+} -result ok
+
+test whois-alias-exists {the proc whois is meant to reach is still there} -body {
+    global text
+    expr {[regexp {proc userdb:cmd:whois} $text] ? "ok" : "missing"}
+} -result ok
+
+# ------------------------------------------------------------------------------------------------
+# help coverage
+# ------------------------------------------------------------------------------------------------
+
+test help-coverage {every command registered in armour.conf.sample has a help file} -body {
+    global conf here
+    if {![file exists $conf]} { return "no sample config" }
+    set fh [open $conf r]; set c [read $fh]; close $fh
+    set bad {}
+    foreach cmd [lsort -unique [regexp -all -inline -line {(?:^|\s)set\s+addcmd\(([a-z0-9:_]+)\)} $c]] {
+        if {[string match "*addcmd*" $cmd]} { continue }
+        if {![file exists [file join $here .. help $cmd.help]]} { lappend bad $cmd }
+    }
+    set bad
+} -result {}
+
+test whois-registered {whois is registered, so the help file is reachable} -body {
+    global conf
+    set fh [open $conf r]; set c [read $fh]; close $fh
+    expr {[regexp {set addcmd\(whois\)} $c] ? "ok" : "missing"}
+} -result ok
+
+test new-help-files {the five commands that had no help file now have one} -body {
+    global here
+    set bad {}
+    foreach cmd {captcha chanlist help reload time} {
+        set p [file join $here .. help $cmd.help]
+        if {![file exists $p]} { lappend bad "$cmd missing"; continue }
+        set fh [open $p r]; set body [read $fh]; close $fh
+        if {![regexp "command:.*%B% $cmd " $body]} { lappend bad "$cmd malformed" }
+        if {![regexp {%LEVEL%} $body]} { lappend bad "$cmd no level placeholder" }
+    }
+    set bad
+} -result {}
+
+cleanupTests

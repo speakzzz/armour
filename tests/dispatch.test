@@ -1,0 +1,293 @@
+#!/usr/bin/env tclsh
+# ------------------------------------------------------------------------------------------------
+# Armour: command argument dispatch, quoted blacklist values, scan-path logging (patch 39)
+#
+# Five dispatch sites handed the command argument on as a Tcl LIST rather than as text:
+#
+#   userdb:pub:cmd      set a [lrange [split $a] 1 end]      -- the "c <cmd>" prefix form
+#   <prefix>:msg:<cmd>  ... msg $n $uh $h [split $a]         -- every /msg command
+#   arm:pubm:binds      ... [lrange [split $text] N end]     -- botnick / global '*' char, x4
+#
+# A Tcl list renders with list quoting, and '#' is special at the start of a list element, so an
+# argument beginning with '#' came back brace-wrapped as {#chan}.  Commands that read their
+# argument as text (arg:word) then saw "{#chan}" instead of "#chan", the optional ?chan? branch
+# never fired, and the channel was consumed as the next positional argument instead.  Observed as:
+#
+#   c mod #netherlands 383 onlynew on
+#   (error): no such entry exists (id: {#netherlands})
+#
+# Commands reading their argument with [lindex $arg N] (add) were unaffected, because list indexing
+# unwraps the very quoting the dispatcher added -- which is why some channel arguments worked and
+# others did not, depending on which command and which prefix form was used.  The glued-prefix pub
+# form (c<cmd>) and DCC always passed the argument through untouched and were never affected.
+#
+# Also here:
+#   - add could not store a value containing a space: the value is read as one whitespace-free
+#     word, so a text blacklist -- whose whole purpose is matching phrases -- structurally could
+#     not hold one.  A double-quoted value is now pulled out before parsing.
+#   - four putlog calls sat unguarded in check:floodnet, which runs on every join, once per adapt
+#     type.  Converted to debug 4, matching the lines around them.
+#
+# Written as invariants over the tree, so a future dispatch site with the same fault fails too.
+#
+#   Usage:  tclsh tests/dispatch.test
+# ------------------------------------------------------------------------------------------------
+
+package require tcltest
+namespace import ::tcltest::*
+
+set root [file join [file dirname [info script]] ..]
+set src  [file join $root armour.tcl]
+if {![file exists $src]} { puts stderr "cannot find $src"; exit 2 }
+proc slurp {path} { set fh [open $path r]; set d [read $fh]; close $fh; return $d }
+
+set text  [slurp $src]
+set lines [split $text \n]
+
+proc extract_proc {name} {
+    global lines; set body ""; set inproc 0
+    foreach line $lines {
+        if {!$inproc} {
+            if {[regexp "^\\s*proc $name \{" $line]} { set inproc 1; append body [string trim $line] \n }
+        } else {
+            append body $line \n
+            if {$line eq "\}"} break
+        }
+    }
+    return $body
+}
+
+# -- the real helpers, lifted out of armour.tcl
+namespace eval h {}
+namespace eval h [extract_proc arg:word]
+namespace eval h [extract_proc arg:tail]
+
+test helpers-loaded {the suite really loaded arg:word and arg:tail -- not vacuous} -body {
+    list [llength [info procs ::h::arg:word]] [llength [info procs ::h::arg:tail]]
+} -result {1 1}
+
+# ------------------------------------------------------------------------------------------------
+# the defect itself: a Tcl list brace-wraps an element beginning with '#'
+# ------------------------------------------------------------------------------------------------
+
+test list-quoting-mangles-channel {a list renders #chan as {#chan} -- the root cause} -body {
+    # -- documents why passing the argument as a list is wrong, rather than asserting on source text
+    set aslist [lrange [split "mod #netherlands 383 onlynew on"] 1 end]
+    set astext [::h::arg:tail "mod #netherlands 383 onlynew on" 1]
+    list [::h::arg:word $aslist 0] [::h::arg:word $astext 0]
+} -result "\{\{#netherlands\}\} #netherlands"
+
+test list-quoting-breaks-ischan {the brace defeats the ?chan? test every command uses} -body {
+    set aslist [lrange [split "mod #chan 1 onlynew on"] 1 end]
+    set astext [::h::arg:tail "mod #chan 1 onlynew on" 1]
+    # -- [string index $first 0] must be "#" for the channel branch to fire
+    list [string index [::h::arg:word $aslist 0] 0] \
+         [string index [::h::arg:word $astext 0] 0]
+} -result "\\{ #"
+
+test arg-tail-preserves-text {arg:tail returns the remainder verbatim, spacing and all} -body {
+    list [::h::arg:tail "mod #chan 383 onlynew on" 1] \
+         [::h::arg:tail "add black text (?i)(a\\s+b|c) ban why here" 1] \
+         [::h::arg:tail "cmd" 1]
+} -result {{#chan 383 onlynew on} {black text (?i)(a\s+b|c) ban why here} {}}
+
+# ------------------------------------------------------------------------------------------------
+# no dispatch site may convert the argument to a list
+# ------------------------------------------------------------------------------------------------
+
+test no-list-dispatch {every command dispatch passes text, not a list} -body {
+    global lines
+    set bad {}
+    set n 0
+    foreach l $lines {
+        incr n
+        if {[regexp {^\s*#} $l]} { continue }
+        if {![regexp {coroexec\s+(arm::)?\$?[\w:]*(:cmd:|pub:login|cmd:ask|cmd:and)} $l]} { continue }
+        # -- the argument must not be built with split or lrange
+        if {[regexp {\[(lrange|split)\s} $l]} { lappend bad "line $n: [string trim $l]" }
+    }
+    set bad
+} -result {}
+
+test dispatch-sites-present {the four dispatchers are all still here -- not vacuous} -body {
+    global text
+    list [expr {[regexp {proc userdb:pub:cmd \{} $text] ? "ok" : "missing"}] \
+         [expr {[regexp {proc \$prefix:msg:\$cmd \{} $text] ? "ok" : "missing"}] \
+         [expr {[regexp {proc arm:pubm:binds \{} $text] ? "ok" : "missing"}] \
+         [expr {[regexp {coroexec arm::\$prefix:cmd:\$cmd dcc} $text] ? "ok" : "missing"}]
+} -result {ok ok ok ok}
+
+test pubm-keeps-original-text {arm:pubm:binds keeps the line verbatim before splitting it} -body {
+    global text
+    list [expr {[regexp {set otext \$text} $text] ? "ok" : "missing"}] \
+         [expr {[regexp -all {arg:tail \$otext} $text] >= 4 ? "ok" : "too few"}]
+} -result {ok ok}
+
+test msg-dispatch-not-split {the msg dispatcher no longer splits its argument} -body {
+    global text
+    list [expr {[regexp {cmd:\$cmd msg \$n \$uh \$h \[split \$a\]} $text] ? "still-split" : "ok"}] \
+         [expr {[regexp {cmd:\$cmd msg \$n \$uh \$h \$a} $text] ? "ok" : "missing"}]
+} -result {ok ok}
+
+# ------------------------------------------------------------------------------------------------
+# add: a double-quoted value may contain spaces
+# ------------------------------------------------------------------------------------------------
+
+# -- the extraction, exactly as arm:cmd:add now performs it
+proc qextract {arg} {
+    set qvalue ""
+    if {[regexp -indices -- {"([^"]+)"} $arg _qall _qval]} {
+        set qvalue [string range $arg [lindex $_qval 0] [lindex $_qval 1]]
+        set arg [string replace $arg [lindex $_qall 0] [lindex $_qall 1] "\x01VALUE\x01"]
+    }
+    return [list $arg $qvalue]
+}
+
+test quoted-value-extracted {a quoted value becomes one placeholder token} -body {
+    lassign [qextract {black text "reach me on" ban spam}] arg qv
+    list $arg $qv [llength [regexp -all -inline {\S+} $arg]]
+} -result "{black text \x01VALUE\x01 ban spam} {reach me on} 5"
+
+test quoted-value-restored {the value position still parses, then the real value returns} -body {
+    lassign [qextract {black text "reach me on" ban it is spam}] arg qv
+    set list   [lindex [split $arg] 0]
+    set method [lindex [split $arg] 1]
+    set value  [lindex [split $arg] 2]
+    set action [lindex [split $arg] 3]
+    if {$qv ne "" && $value eq "\x01VALUE\x01"} { set value $qv }
+    list $list $method $value $action [::h::arg:tail $arg 4]
+} -result {black text {reach me on} ban {it is spam}}
+
+test unquoted-value-unaffected {an ordinary value parses exactly as before} -body {
+    lassign [qextract {black text (?i)(reach\s+me\s+on) ban spam}] arg qv
+    set value [lindex [split $arg] 2]
+    if {$qv ne "" && $value eq "\x01VALUE\x01"} { set value $qv }
+    list $value $qv
+} -result {{(?i)(reach\s+me\s+on)} {}}
+
+test quoted-before-unban {the quoted value survives the -unban re-join} -body {
+    # -- -unban rebuilds the argument with [join ... " "], which would destroy inner spacing;
+    # -- the placeholder has none, so extraction must happen first (and now does)
+    lassign [qextract {black text "leave my number" ban -unban spam}] arg qv
+    set words [list]
+    foreach w [regexp -all -inline {\S+} $arg] {
+        if {![string equal -nocase $w "-unban"]} { lappend words $w }
+    }
+    set arg [join $words " "]
+    set value [lindex [split $arg] 2]
+    if {$qv ne "" && $value eq "\x01VALUE\x01"} { set value $qv }
+    set value
+} -result {leave my number}
+
+test add-extracts-before-unban {in the source, the quoted block precedes the -unban block} -body {
+    global text
+    set q [string first "set qvalue \"\"; set qarg \$arg" $text]
+    set u [string first "set dounban 0" $text]
+    expr {$q > 0 && $u > 0 && $q < $u ? "ok" : "wrong order"}
+} -result ok
+
+test add-logs-typed-line {the command log records the line as typed, not the placeholder} -body {
+    global text
+    expr {[regexp {set log "\$chan \[string trim \$qarg\]"} $text] ? "ok" : "missing"}
+} -result ok
+
+# ------------------------------------------------------------------------------------------------
+# the scan hot path must not log unguarded
+# ------------------------------------------------------------------------------------------------
+
+test no-unguarded-putlog-in-scan {check:floodnet logs through debug, not putlog} -body {
+    global lines
+    set bad {}
+    set n 0
+    set inproc 0
+    foreach l $lines {
+        incr n
+        if {[regexp {^\s*proc check:floodnet \{} $l]} { set inproc 1; continue }
+        if {$inproc && [regexp {^\s*proc \S+ \{} $l]} { set inproc 0 }
+        if {!$inproc} { continue }
+        if {[regexp {^\s*#} $l]} { continue }
+        if {[regexp {^\s*putlog } $l]} { lappend bad "line $n" }
+    }
+    set bad
+} -result {}
+
+test floodnet-proc-found {check:floodnet is really in the tree -- not vacuous} -body {
+    global text
+    expr {[regexp {proc check:floodnet \{} $text] ? "ok" : "missing"}
+} -result ok
+
+# ------------------------------------------------------------------------------------------------
+# help files must describe what the commands accept
+# ------------------------------------------------------------------------------------------------
+
+test mod-help-lists-flags {mod.help documents every flag mod accepts} -setup {
+    global root
+    set ::modhelp [slurp [file join $root help mod.help]]
+    # -- the flags mod's own usage string offers
+    if {![regexp -line {usage:%B% mod \?chan\? <id> <([^>]*)>} $::modhelp -> ::helpflags]} {
+        set ::helpflags ""
+    }
+} -body {
+    global text
+    if {![regexp {\002mod\002: <id> <(.*?)>} $text -> srcflags]} {
+        # -- fall back to the reply:usage line, however it is phrased
+        set srcflags ""
+    }
+    set missing {}
+    foreach f {value action limit depends reason continue ircbl nochans onlykick onlynew
+               noident manual captcha disabled onlysecure notsecure silent} {
+        if {[lsearch -exact [split $::helpflags |] $f] < 0} { lappend missing $f }
+    }
+    set missing
+} -result {}
+
+test mod-help-typo-fixed {the onolykick typo is gone} -body {
+    global modhelp
+    expr {[string first "onolykick" $modhelp] >= 0 ? "typo-present" : "ok"}
+} -result ok
+
+test mod-help-explains-onlynew {mod.help says what onlynew does} -body {
+    global modhelp
+    expr {[string match "*onlynew (only match clients who joined*" $modhelp] ? "ok" : "undocumented"}
+} -result ok
+
+test add-help-limit-scope {add.help no longer excludes text entries from joins:secs:hold} -setup {
+    global root
+    set ::addhelp [slurp [file join $root help add.help]]
+} -body {
+    list [expr {[string first "only applies to host or regex blacklist entries" $::addhelp] >= 0 \
+                ? "still-wrong" : "ok"}] \
+         [expr {[string first "host, regex or text blacklist entries" $::addhelp] >= 0 \
+                ? "ok" : "missing"}]
+} -result {ok ok}
+
+test add-help-limit-matches-code {the code really does allow a limit on text entries} -body {
+    global text
+    # -- the real gate on the limit field, and the error text it prints
+    list [expr {[regexp {\$method ne "host" && \$method ne "regex" && \$method ne "text"} $text] \
+                ? "ok" : "gate-changed"}] \
+         [expr {[string first "only relevant for host, regex, and text blacklist types" $text] >= 0 \
+                ? "ok" : "message-changed"}]
+} -result {ok ok}
+
+test add-help-shows-quoting {add.help shows that a value may be quoted} -body {
+    global addhelp
+    expr {[string first {<value|"value with spaces">} $addhelp] >= 0 ? "ok" : "missing"}
+} -result ok
+
+# ------------------------------------------------------------------------------------------------
+# help files keep one line-ending style (these two are CRLF)
+# ------------------------------------------------------------------------------------------------
+
+test help-line-endings-intact {the edited help files are still pure CRLF} -body {
+    global root
+    set bad {}
+    foreach f {mod.help add.help} {
+        set fh [open [file join $root help $f] rb]; set d [read $fh]; close $fh
+        set crlf [regexp -all "\r\n" $d]; set total [regexp -all "\n" $d]
+        if {$crlf != $total} { lappend bad "$f ($crlf of $total CRLF)" }
+    }
+    set bad
+} -result {}
+
+cleanupTests

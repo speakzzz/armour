@@ -1,0 +1,181 @@
+#!/usr/bin/env tclsh
+# ------------------------------------------------------------------------------------------------
+# Armour: file hygiene invariants (patch 35)
+#
+#   - add:blockingbans was defined twice: patch 16's catch-all fix added a second copy rather than
+#     replacing the first.  The later one wins at load, so the bot behaved correctly, but
+#     tests/banblock.test extracts the FIRST match and so tested the dead copy -- which is why two
+#     of its cases failed.
+#   - userdb:userchan was dead code that could never have run: its formal parameter was written
+#     {$user}, and it selected cid,level FROM channels where neither column exists.
+#   - thirteen output lines carried an odd number of \002, leaving IRC bold open.
+#
+# These are written as invariants over the whole file rather than assertions about three specific
+# spots, so a future duplicate, dollar-sign parameter or unbalanced marker fails them too.
+#
+#   Usage:  tclsh tests/hygiene.test
+# ------------------------------------------------------------------------------------------------
+
+package require tcltest
+namespace import ::tcltest::*
+
+set src [file join [file dirname [info script]] .. armour.tcl]
+if {![file exists $src]} { puts stderr "cannot find armour.tcl at $src"; exit 2 }
+set fh [open $src r]; set text [read $fh]; close $fh
+set lines [split $text \n]
+
+# -- the same first-match extraction tests/banblock.test and the other suites use
+proc extract_proc {name} {
+    global lines; set body ""; set inproc 0
+    foreach line $lines {
+        if {!$inproc} {
+            if {[string match "proc $name \{*" $line]} { set inproc 1; append body $line \n }
+        } else { append body $line \n; if {$line eq "\}"} break }
+    }
+    return $body
+}
+
+# ------------------------------------------------------------------------------------------------
+# one definition per procedure
+# ------------------------------------------------------------------------------------------------
+
+test no-unguarded-duplicates {no procedure is defined twice without an info-commands guard} -body {
+    global lines
+    # -- collect every definition line number per name
+    set seen [dict create]
+    for {set i 0} {$i < [llength $lines]} {incr i} {
+        set l [lindex $lines $i]
+        if {![regexp {^\s*proc\s+(\S+)\s+\{} $l -> p]} { continue }
+        dict lappend seen [string trim $p "{}"] $i
+    }
+    set bad {}
+    dict for {name at} $seen {
+        if {[llength $at] < 2} { continue }
+        # -- a copy is legitimate when it sits behind "if {[info commands ...] eq {}}", whichever
+        # -- order the two appear in; only a name with MORE THAN ONE unguarded copy is a problem
+        set unguarded {}
+        foreach i $at {
+            set guarded 0
+            for {set j [expr {$i - 4}]} {$j < $i} {incr j} {
+                if {$j < 0} { continue }
+                if {[string match "*info commands*" [lindex $lines $j]]} { set guarded 1 }
+            }
+            if {!$guarded} { lappend unguarded [expr {$i + 1}] }
+        }
+        if {[llength $unguarded] > 1} { lappend bad "$name at lines [join $unguarded {, }]" }
+    }
+    set bad
+} -result {}
+
+test blockingbans-once {add:blockingbans is defined exactly once} -body {
+    global lines
+    set n 0
+    foreach l $lines { if {[string match "proc add:blockingbans \{*" $l]} { incr n } }
+    set n
+} -result 1
+
+test blockingbans-is-fixed {the surviving definition is the one with the catch-all guard} -body {
+    set body [extract_proc add:blockingbans]
+    list [expr {[regexp {\$bhost eq "\*"} $body] ? "guarded" : "missing-guard"}] \
+         [expr {[regexp {string last "@"} $body] ? "last-at" : "first-at"}]
+} -result {guarded last-at}
+
+test blockingbans-catchall {a bare-* host ban is not reported -- the case that was failing} -setup {
+    namespace eval armhyg {}
+    namespace eval armhyg [extract_proc add:blockingbans]
+    # -- the ban list the proc reads, in chanbans' {mask who ts} shape
+    proc ::armhyg::chanbans {chan} {
+        return [list [list *nick*!*@* bot 0] \
+                     [list *!*~ident@* bot 0] \
+                     [list *!*@*.example.org bot 0]]
+    }
+} -body {
+    # -- only the specific host ban blocks a whitelist entry for that host
+    ::armhyg::add:blockingbans #dallas host.example.org
+} -result {*!*@*.example.org}
+
+test blockingbans-no-match {an unrelated host ban is not reported either} -setup {
+    namespace eval armhyg {}
+    namespace eval armhyg [extract_proc add:blockingbans]
+    proc ::armhyg::chanbans {chan} { return [list [list *!*@*.evil.net bot 0]] }
+} -body {
+    ::armhyg::add:blockingbans #dallas host.example.org
+} -result {}
+
+# ------------------------------------------------------------------------------------------------
+# procedure signatures
+# ------------------------------------------------------------------------------------------------
+
+test no-dollar-params {no procedure declares a parameter with a literal dollar sign} -body {
+    global lines
+    set bad {}
+    foreach l $lines {
+        if {![regexp {^\s*proc\s+(\S+)\s+\{(.*?)\}\s*\{} $l -> p args]} { continue }
+        # -- a dollar sign inside a default VALUE is fine (randpass's character set has one);
+        # -- only one starting a parameter NAME is wrong
+        if {[regexp {(?:^|\{|\s)\$[A-Za-z_]} $args]} { lappend bad $p }
+    }
+    set bad
+} -result {}
+
+test userchan-gone {the dead userdb:userchan is removed} -body {
+    global text
+    expr {[regexp {proc userdb:userchan} $text] ? "still-there" : "ok"}
+} -result ok
+
+test getchan-remains {the live equivalent is untouched} -body {
+    global text lines
+    set n 0
+    foreach l $lines { if {[string match "*userdb:get:chan*" $l]} { incr n } }
+    list [expr {[regexp {proc userdb:get:chan} $text] ? "defined" : "missing"}] \
+         [expr {$n > 20 ? "widely-used" : "only $n uses"}]
+} -result {defined widely-used}
+
+# ------------------------------------------------------------------------------------------------
+# SQL: the levels table holds per-channel access, not channels
+# ------------------------------------------------------------------------------------------------
+
+test no-level-from-channels {nothing selects cid or level out of the channels table} -body {
+    global lines
+    set bad {}
+    foreach l $lines {
+        if {[regexp -nocase {SELECT[^"]*\b(cid|level|uid)\b[^"]*FROM\s+channels} $l]} {
+            lappend bad [string trim $l]
+        }
+    }
+    set bad
+} -result {}
+
+# ------------------------------------------------------------------------------------------------
+# IRC formatting: bold must be closed
+# ------------------------------------------------------------------------------------------------
+
+test bold-balanced {every line that emits output closes the bold it opens} -body {
+    global lines
+    set bad {}
+    set n 0
+    foreach l $lines {
+        incr n
+        if {[regexp {^\s*#} $l]} { continue }
+        if {![regexp {(reply|debug|putlog|putquick|puthelp|putnotc|report)} $l]} { continue }
+        set c [regexp -all {\\002} $l]
+        if {$c > 0 && $c % 2} { lappend bad $n }
+    }
+    set bad
+} -result {}
+
+test bold-count-sane {the file still uses bold -- the check above is not vacuous} -body {
+    global text
+    expr {[regexp -all {\\002} $text] > 500 ? "many" : "few"}
+} -result many
+
+test bold-house-style {the uid replies use the plain-paren, bold-label form} -body {
+    global text
+    set bad {}
+    foreach pat {{\002(uid:} {\002(\002uid:}} {
+        if {[string first $pat $text] >= 0} { lappend bad $pat }
+    }
+    set bad
+} -result {}
+
+cleanupTests

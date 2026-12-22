@@ -1,0 +1,162 @@
+#!/usr/bin/env tclsh
+# ------------------------------------------------------------------------------------------------
+# Armour: single-value pattern entries, and the false config error on upgrade (patch 40)
+#
+#   - arm:cmd:add set its iteration variable with `set loop $value` for the regex, rname and text
+#     methods, then ran `foreach tvalue $loop`.  Tcl parses a bare string as a list, so a value
+#     containing whitespace was iterated word by word and became one entry per word:
+#
+#         c add #chan black text "reach me on" ban spam
+#         added text blacklist entry (id: 387 -- value: reach ...)
+#         added text blacklist entry (id: 388 -- value: me ...)
+#         added text blacklist entry (id: 389 -- value: on ...)
+#
+#     Latent until patch 39 made a space-bearing value reachable: every value had been a single
+#     word, which iterates once and hides the fault.  [list $value] makes the intent explicit.
+#
+#   - update:config read each setting with cfg:get BEFORE testing [info exists cfg($var)].  cfg:get
+#     announces "(!CONFIG ERROR!) -- setting not found" to the report channel for a setting it
+#     cannot find, so every upgrade that introduced a setting raised a false alarm for it -- on the
+#     line immediately before the code that handled the new setting correctly:
+#
+#         info: check 1 new config setting (weather:geo:key)
+#         Armour: config error -- setting not found: cfg(weather:geo:key)
+#
+#   Usage:  tclsh tests/addloop.test
+# ------------------------------------------------------------------------------------------------
+
+package require tcltest
+namespace import ::tcltest::*
+
+set root [file join [file dirname [info script]] ..]
+set src  [file join $root armour.tcl]
+if {![file exists $src]} { puts stderr "cannot find $src"; exit 2 }
+proc slurp {path} { set fh [open $path r]; set d [read $fh]; close $fh; return $d }
+
+set text  [slurp $src]
+set lines [split $text \n]
+
+test tree-loaded {the suite can see armour.tcl -- not vacuous} -body {
+    global lines
+    expr {[llength $lines] > 20000 ? "ok" : "only [llength $lines] lines"}
+} -result ok
+
+# ------------------------------------------------------------------------------------------------
+# a pattern value is one value, not a list of words
+# ------------------------------------------------------------------------------------------------
+
+test foreach-over-string-splits {Tcl iterates a bare string word by word -- the root cause} -body {
+    # -- documents the defect rather than asserting on source text
+    set value "reach me on"
+    set asstring 0; foreach t $value { incr asstring }
+    set aslist 0;   foreach t [list $value] { incr aslist }
+    list $asstring $aslist
+} -result {3 1}
+
+test single-word-value-hid-it {a single-word value iterates once either way} -body {
+    set value {(?i)(reach\s+me\s+on)}
+    set asstring 0; foreach t $value { incr asstring }
+    set aslist 0;   foreach t [list $value] { incr aslist }
+    list $asstring $aslist
+} -result {1 1}
+
+test pattern-loop-is-wrapped {add wraps a pattern value with [list] before iterating} -body {
+    global text
+    list [expr {[regexp {ne "text"\} \{ set loop \[split \$value ,\] \} else \{ set loop \[list \$value\] \}} $text] \
+                ? "ok" : "missing"}] \
+         [expr {[regexp {\} else \{ set loop \$value \}} $text] ? "bare-string-still-there" : "ok"}]
+} -result {ok ok}
+
+test comma-split-preserved {the comma-separated form for non-pattern methods is untouched} -body {
+    global text
+    expr {[regexp {set loop \[split \$value ,\]} $text] ? "ok" : "lost"}
+} -result ok
+
+test comma-form-still-multi {a comma list of hosts still yields one entry per host} -body {
+    # -- the behaviour the else-branch must not disturb
+    set value "1.2.3.4,5.6.7.8,9.10.11.12"
+    set n 0; foreach t [split $value ,] { incr n }
+    set n
+} -result 3
+
+test quoted-value-yields-one-entry {end to end: a quoted phrase makes exactly one entry} -body {
+    # -- replays add's own parsing: quoted extraction (patch 39) then the loop (patch 40)
+    set arg {black text "reach me on" ban spam}
+    set qvalue ""
+    if {[regexp -indices -- {"([^"]+)"} $arg _qall _qval]} {
+        set qvalue [string range $arg [lindex $_qval 0] [lindex $_qval 1]]
+        set arg [string replace $arg [lindex $_qall 0] [lindex $_qall 1] "\x01VALUE\x01"]
+    }
+    set method [lindex [split $arg] 1]
+    set value  [lindex [split $arg] 2]
+    if {$qvalue ne "" && $value eq "\x01VALUE\x01"} { set value $qvalue }
+    if {$method ne "regex" && $method ne "rname" && $method ne "text"} {
+        set loop [split $value ,]
+    } else {
+        set loop [list $value]
+    }
+    set entries {}
+    foreach tvalue $loop { lappend entries $tvalue }
+    list [llength $entries] [lindex $entries 0]
+} -result {1 {reach me on}}
+
+# ------------------------------------------------------------------------------------------------
+# update:config must not read a setting before testing for it
+# ------------------------------------------------------------------------------------------------
+
+test cfgget-reports-missing {cfg:get announces a missing setting to the report channel} -body {
+    global text
+    # -- the behaviour that made the premature read harmful
+    list [expr {[string first "(!CONFIG ERROR!)\\002 -- setting not found" $text] >= 0 ? "ok" : "changed"}] \
+         [expr {[regexp {putnotc \$cfg\(chan:report\) "Armour: \\002config error} $text] ? "ok" : "changed"}]
+} -result {ok ok}
+
+test update-config-tests-before-reading {the existence test precedes the lookup} -body {
+    global lines
+    set lookup -1; set guard -1; set n 0
+    foreach l $lines {
+        incr n
+        if {$lookup < 0 && [regexp {^\s*if \{\[info exists cfg\(\$var\)\]\} \{ set curval \[cfg:get \$var\] \}} $l]} {
+            set guard $n
+        }
+        if {[regexp {^\s*set curval \[cfg:get \$var\]\s*$} $l]} { set lookup $n }
+    }
+    # -- the bare, unguarded lookup must be gone; the guarded one must be present
+    list [expr {$lookup < 0 ? "ok" : "unguarded lookup at line $lookup"}] \
+         [expr {$guard > 0 ? "ok" : "guarded lookup missing"}]
+} -result {ok ok}
+
+test update-config-still-writes-new {a new setting is still carried into the config} -body {
+    global text
+    list [expr {[regexp {incr new\s*\n\s*lappend newsettings \$var} $text] ? "ok" : "missing"}] \
+         [expr {[regexp {new config setting \$var with config value = \$val} $text] ? "ok" : "missing"}]
+} -result {ok ok}
+
+test update-config-keeps-existing {an existing non-default value is still preserved} -body {
+    global text
+    list [expr {[regexp {using existing config value: \$var = \$curval} $text] ? "ok" : "missing"}] \
+         [expr {[regexp {puts \$fd "set cfg\(\$var\) \\"\$curval\\""} $text] ? "ok" : "missing"}]
+} -result {ok ok}
+
+test upgrade-paths-simulated {all three branches behave, with no lookup of an absent setting} -body {
+    # -- replays update:config's decision with a stub cfg:get that records every read
+    array set cfg {existing.same default  existing.changed mine}
+    set ::reads {}
+    proc cfgget {var} { lappend ::reads $var; return $::cfg2($var) }
+    array set ::cfg2 [array get cfg]
+    set out {}
+    foreach {var val} {existing.same default existing.changed default brand.new default} {
+        set curval ""
+        if {[info exists cfg($var)]} { set curval [cfgget $var] }
+        if {![info exists cfg($var)]} {
+            lappend out "$var:new"
+        } elseif {$curval eq $val} {
+            lappend out "$var:unchanged"
+        } else {
+            lappend out "$var:kept($curval)"
+        }
+    }
+    list $out [expr {[lsearch -exact $::reads brand.new] < 0 ? "never-read" : "READ-WHILE-ABSENT"}]
+} -result {{existing.same:unchanged existing.changed:kept(mine) brand.new:new} never-read}
+
+cleanupTests

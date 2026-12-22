@@ -1,0 +1,179 @@
+#!/usr/bin/env tclsh
+# ------------------------------------------------------------------------------------------------
+# Armour: plugin command registration and plugin config keys (patch 36)
+#
+#   - the weather dependency guard tested arm:cmd:weather, which exists nowhere: the plugin
+#     defines weather:cmd:weather.  The guard was therefore always true and addcmd(weather) was
+#     unset on every start, loaded or not -- while addcmd(w), registered beside it, survived.
+#   - armour.conf.sample declared addcmd(weather) with prefix "arm" instead of "weather".
+#   - cfg(weather:key) was declared twice in the sample, for two different services: the weather
+#     plugin reads it as an openweathermap.org key, weathergov as an OpenCage geocoding key.  The
+#     second declaration won, so one plugin always got a key for the wrong service.
+#   - report's fallback guard tested the qualified "arm::report" from inside namespace arm, which
+#     resolves to ::arm::arm::report and never exists.
+#
+# Written as invariants over the tree, so a future wrong prefix, wrong guard or duplicated setting
+# fails them too.
+#
+#   Usage:  tclsh tests/plugincfg.test
+# ------------------------------------------------------------------------------------------------
+
+package require tcltest
+namespace import ::tcltest::*
+
+set root [file join [file dirname [info script]] ..]
+set src  [file join $root armour.tcl]
+set conf [file join $root armour.conf.sample]
+foreach f [list $src $conf] {
+    if {![file exists $f]} { puts stderr "cannot find $f"; exit 2 }
+}
+proc slurp {path} { set fh [open $path r]; set d [read $fh]; close $fh; return $d }
+
+set text  [slurp $src]
+set lines [split $text \n]
+set cfgtext [slurp $conf]
+
+# -- every procedure defined anywhere in the tree, plugins and subdirectories included
+set srcfiles [list $src]
+foreach pat {plugins/*.tcl plugins/*/*.tcl packages/*.tcl} {
+    foreach f [glob -nocomplain -directory $root $pat] { lappend srcfiles $f }
+}
+set defined [dict create]
+foreach f $srcfiles {
+    foreach l [split [slurp $f] \n] {
+        if {[regexp {^\s*proc\s+(\S+)\s+\{} $l -> p]} { dict set defined [string trim $p "{}"] $f }
+    }
+}
+
+proc extract_proc {name} {
+    global lines; set body ""; set inproc 0
+    foreach line $lines {
+        if {!$inproc} {
+            if {[string match "proc $name \{*" $line]} { set inproc 1; append body $line \n }
+        } else { append body $line \n; if {$line eq "\}"} break }
+    }
+    return $body
+}
+
+test tree-scan-sane {the suite can see the plugin files -- these checks are not vacuous} -body {
+    global srcfiles defined
+    list [expr {[llength $srcfiles] > 10 ? "many-files" : "only [llength $srcfiles]"}] \
+         [expr {[dict size $defined] > 300 ? "many-procs" : "only [dict size $defined]"}] \
+         [dict exists $defined weather:cmd:weather]
+} -result {many-files many-procs 1}
+
+# ------------------------------------------------------------------------------------------------
+# plugin-dependency guards must name a procedure that exists somewhere
+# ------------------------------------------------------------------------------------------------
+
+test guards-name-real-procs {every info-commands guard tests a procedure defined in the tree} -body {
+    global lines defined
+    set bad {}
+    foreach l $lines {
+        foreach m [regexp -all -inline {\[info commands "?([A-Za-z_][\w:]*)"?\]\s*eq\s*""} $l] {
+            if {[string match {*info commands*} $m]} { continue }
+            if {[dict exists $defined $m]} { continue }
+            lappend bad $m
+        }
+    }
+    lsort -unique $bad
+} -result {}
+
+test weather-guard {the weather guard names the proc the plugin actually defines} -body {
+    global text
+    list [expr {[regexp {info commands weather:cmd:weather} $text] ? "ok" : "missing"}] \
+         [expr {[regexp {info commands arm:cmd:weather} $text] ? "old-guard" : "ok"}]
+} -result {ok ok}
+
+test weather-strips-both {the guard strips addcmd(w) too, not just addcmd(weather)} -body {
+    global lines
+    # -- find the guard block and check both unsets are inside it
+    set i [lsearch -glob $lines {*info commands weather:cmd:weather*}]
+    if {$i < 0} { return "guard not found" }
+    set block [join [lrange $lines $i [expr {$i + 4}]] \n]
+    list [regexp {unset addcmd\(weather\)} $block] [regexp {unset addcmd\(w\)} $block]
+} -result {1 1}
+
+test report-guard-unqualified {report's fallback guard is unqualified, like debug's} -body {
+    global text
+    list [expr {[regexp {info commands "arm::report"} $text] ? "qualified" : "ok"}] \
+         [expr {[regexp {info commands report\]} $text] ? "ok" : "missing"}]
+} -result {ok ok}
+
+# ------------------------------------------------------------------------------------------------
+# addcmd prefixes must point at a handler that exists
+# ------------------------------------------------------------------------------------------------
+
+test addcmd-prefixes {every addcmd declaration resolves to a handler in the tree} -body {
+    global cfgtext defined root
+    # -- the sample config declares most commands; each plugin may declare its own
+    set sources [list [list armour.conf.sample $cfgtext]]
+    foreach pat {plugins/*.tcl plugins/*/*.tcl} {
+        foreach f [glob -nocomplain -directory $root $pat] {
+            lappend sources [list [file tail $f] [slurp $f]]
+        }
+    }
+    set bad {}
+    foreach pair $sources {
+        lassign $pair label body
+        foreach l [split $body \n] {
+            if {![regexp {^\s*set\s+addcmd\(([a-z0-9:_]+)\)\s*\{([^\}]*)\}} $l -> name decl]} { continue }
+            set prefix [lindex $decl 0]
+            if {$prefix eq ""} { continue }
+            if {![dict exists $defined "${prefix}:cmd:${name}"]} {
+                lappend bad "$label: addcmd($name) prefix '$prefix' -> ${prefix}:cmd:${name}"
+            }
+        }
+    }
+    lsort -unique $bad
+} -result {}
+
+test weather-prefix {the sample declares the weather command under the weather prefix} -body {
+    global cfgtext
+    if {![regexp -line {^set addcmd\(weather\)\s*\{\s*(\S+)} $cfgtext -> p]} { return "not declared" }
+    set p
+} -result weather
+
+# ------------------------------------------------------------------------------------------------
+# config settings: one declaration each, and the two weather keys are distinct
+# ------------------------------------------------------------------------------------------------
+
+test no-duplicate-settings {no cfg setting is declared twice in the sample config} -body {
+    global cfgtext
+    set seen [dict create]
+    set bad {}
+    foreach l [split $cfgtext \n] {
+        if {![regexp {^\s*set\s+cfg\(([^)]+)\)} $l -> k]} { continue }
+        if {[dict exists $seen $k]} { lappend bad $k } else { dict set seen $k 1 }
+    }
+    lsort -unique $bad
+} -result {}
+
+test weather-keys-distinct {the two weather plugins read two different key settings} -setup {
+    global root
+    set ::wsrc  [slurp [file join $root plugins weather.tcl]]
+    set ::wgsrc [slurp [file join $root plugins weathergov.tcl]]
+} -body {
+    # -- weather.tcl wants an openweathermap key; weathergov.tcl wants an OpenCage geocoding key
+    list [expr {[regexp {cfg:get weather:key} $::wsrc] ? "ok" : "missing"}] \
+         [expr {[regexp {cfg:get weather:geo:key} $::wgsrc] ? "ok" : "missing"}] \
+         [expr {[regexp {cfg:get weather:key\]} $::wgsrc] ? "still-shared" : "ok"}]
+} -result {ok ok ok}
+
+test both-keys-declared {both key settings exist in the sample config} -body {
+    global cfgtext
+    list [expr {[regexp -line {^set cfg\(weather:key\)} $cfgtext] ? "ok" : "missing"}] \
+         [expr {[regexp -line {^set cfg\(weather:geo:key\)} $cfgtext] ? "ok" : "missing"}]
+} -result {ok ok}
+
+test geo-key-hidden {the new key is treated as a secret by conf} -setup {
+    namespace eval cs {}
+    namespace eval cs [extract_proc conf:sensitive]
+} -body {
+    # -- covered by the :key suffix rule, so conf never echoes it to a channel
+    list [::cs::conf:sensitive weather:geo:key] \
+         [::cs::conf:sensitive weather:key] \
+         [::cs::conf:sensitive weather:units]
+} -result {1 1 0}
+
+cleanupTests

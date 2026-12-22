@@ -1,0 +1,287 @@
+#!/usr/bin/env tclsh
+# ------------------------------------------------------------------------------------------------
+# Armour: DroneBL / IRCBL command plumbing (patch 32)
+#
+#   - rbl:type resolves the submission class: an explicit numeric argument wins, a non-numeric
+#     word is a comment and falls through to cfg($list:type)
+#   - add parses that optional class at the right argument index, with and without ?chan?
+#     (pre-patch, `add #chan dronebl ip <ip> comment` put the IP itself into the comment)
+#   - view's dronebl branch no longer reads $value / $method, which that proc never sets and
+#     which made `view dronebl <ip>` throw: can't read "value": no such variable
+#   - the dronebl:lvl / ircbl:lvl access gate is actually read before submitting
+#   - rem's DroneBL guard fires (it set a variable, norbl, that nothing read)
+#
+# The procs and the individual code lines under test are extracted from armour.tcl, so these
+# cases exercise the shipped code rather than a copy of it.
+#
+#   Usage:  tclsh tests/dronebl.test
+# ------------------------------------------------------------------------------------------------
+
+package require tcltest
+namespace import ::tcltest::*
+
+set src [file join [file dirname [info script]] .. armour.tcl]
+if {![file exists $src]} { puts stderr "cannot find armour.tcl at $src"; exit 2 }
+set fh [open $src r]; set lines [split [read $fh] \n]; close $fh
+
+# -- pull a whole proc out of the source
+proc extract_proc {name} {
+    global lines; set body ""; set inproc 0
+    foreach line $lines {
+        if {!$inproc} {
+            if {[string match "proc $name \{*" $line]} { set inproc 1; append body $line \n }
+        } else { append body $line \n; if {$line eq "\}"} break }
+    }
+    return $body
+}
+
+# -- the single line matching $glob, plus the $n-1 lines after it.  An absent match returns "",
+# -- so that running this suite against pre-patch code fails the individual cases that depend on
+# -- the new code rather than aborting the whole file.  More than one match is a bug in the glob.
+proc extract_block {glob {n 1}} {
+    global lines
+    set hits [lsearch -all -glob $lines $glob]
+    if {[llength $hits] > 1} {
+        puts stderr "glob is ambiguous, matched [llength $hits] lines: $glob"; exit 2
+    }
+    if {[llength $hits] == 0} { return "" }
+    set i [lindex $hits 0]
+    return [join [lrange $lines $i [expr {$i + $n - 1}]] \n]
+}
+
+# -- lines from the one matching $from up to (not including) the next one matching $to
+proc extract_until {from to} {
+    global lines
+    set hits [lsearch -all -glob $lines $from]
+    if {[llength $hits] > 1} {
+        puts stderr "glob is ambiguous, matched [llength $hits] lines: $from"; exit 2
+    }
+    if {[llength $hits] == 0} { return "" }
+    set i [lindex $hits 0]
+    set rest [lrange $lines [expr {$i + 1}] end]
+    set j [lsearch -glob $rest $to]
+    if {$j < 0} { return "" }
+    return [join [lrange $lines $i [expr {$i + $j}]] \n]
+}
+
+# ------------------------------------------------------------------------------------------------
+# rbl:type -- class resolution
+# ------------------------------------------------------------------------------------------------
+
+namespace eval arm {
+    variable conf
+    proc cfg:get {setting {chan ""}} {
+        variable conf
+        if {![info exists conf($setting)]} { error "no such config setting: $setting" }
+        return $conf($setting)
+    }
+}
+set ::arm::conf(dronebl:type) 17
+set ::arm::conf(ircbl:type) 11
+namespace eval arm [extract_proc rbl:type]
+interp alias {} rtype {} ::arm::rbl:type
+
+test type-exists {rbl:type is defined in armour.tcl} -body {
+    expr {[info commands ::arm::rbl:type] ne "" ? "yes" : "no"}
+} -result yes
+
+test type-default {with no class given, the configured default is used} -body {
+    list [rtype dronebl] [rtype ircbl]
+} -result {17 11}
+
+test type-explicit {an explicit numeric class overrides the configured default} -body {
+    list [rtype dronebl 19] [rtype ircbl 3] [rtype dronebl 0]
+} -result {19 3 0}
+
+test type-comment-not-class {a non-numeric word is a comment, so the default still applies} -body {
+    list [rtype dronebl "open"] [rtype dronebl "17proxy"] [rtype dronebl "-1"] \
+         [rtype dronebl "1 9"] [rtype dronebl " 19"]
+} -result {17 17 17 17 17}
+
+test type-unknown-list {an unknown list yields empty, and never reads a config setting} -body {
+    list [rtype white] [rtype white 19] [rtype "" 19]
+} -result {{} {} {}}
+
+test type-config-read {the default comes from cfg(), not a hardcoded constant} -setup {
+    set ::arm::conf(dronebl:type) 8
+} -cleanup {
+    set ::arm::conf(dronebl:type) 17
+} -body {
+    rtype dronebl
+} -result 8
+
+test type-per-list {each list reads its own setting} -setup {
+    set ::arm::conf(ircbl:type) 5
+} -cleanup {
+    set ::arm::conf(ircbl:type) 11
+} -body {
+    list [rtype dronebl] [rtype ircbl]
+} -result {17 5}
+
+# ------------------------------------------------------------------------------------------------
+# add -- where the optional class sits in the argument list
+# ------------------------------------------------------------------------------------------------
+
+proc arg:word {text n} { return [lindex [regexp -all -inline {\S+} $text] $n] }
+proc arg:tail {text n} {
+    set text [string trimleft $text]
+    for {set i 0} {$i < $n} {incr i} {
+        if {![regexp -indices -- {^\S+\s*} $text m]} { return "" }
+        set text [string range $text [expr {[lindex $m 1] + 1}] end]
+    }
+    return [string trim $text]
+}
+
+# -- the four real lines from arm:cmd:add that split class from comment
+set addsplit [extract_block {*set rbln \[expr*$ischan ? 4 : 3*} 4]
+
+# -- run them over a given command line, returning {class comment}
+proc addparse {argline chanflag} {
+    global addsplit
+    set arg $argline; set ischan $chanflag
+    eval $addsplit
+    return [list $given $comment]
+}
+
+test add-no-class {no class and no comment} -body {
+    addparse {dronebl ip 1.2.3.4} 0
+} -result {{} {}}
+
+test add-class-only {a trailing number is taken as the class} -body {
+    addparse {dronebl ip 1.2.3.4 19} 0
+} -result {19 {}}
+
+test add-class-and-comment {class first, then the comment} -body {
+    addparse {dronebl ip 1.2.3.4 19 open socks proxy} 0
+} -result {19 {open socks proxy}}
+
+test add-comment-only {a word in the class position is a comment, as it always was} -body {
+    addparse {dronebl ip 1.2.3.4 open socks proxy} 0
+} -result {{} {open socks proxy}}
+
+test add-chan-class {with ?chan? given, the class is one word later} -body {
+    addparse {#dallas dronebl ip 1.2.3.4 19 open proxy} 1
+} -result {19 {open proxy}}
+
+test add-chan-comment-fix {the chan form no longer swallows the IP into the comment} -body {
+    # -- pre-patch this gave "1.2.3.4 drone detected", because the comment index was fixed at 3
+    # -- regardless of the optional channel argument
+    addparse {#dallas dronebl ip 1.2.3.4 drone detected} 1
+} -result {{} {drone detected}}
+
+test add-global-chan {the global "*" channel form behaves like a named channel} -body {
+    addparse {* dronebl ip 1.2.3.4 19} 1
+} -result {19 {}}
+
+test add-comma-values {a comma list of IPs does not disturb the class index} -body {
+    addparse {dronebl ip 1.2.3.4,5.6.7.8 19 botnet} 0
+} -result {19 botnet}
+
+test add-class-feeds-rbltype {what add parses is what rbl:type resolves} -body {
+    lassign [addparse {dronebl ip 1.2.3.4 19 proxy} 0] g c
+    lassign [addparse {dronebl ip 1.2.3.4 proxy} 0] g2 c2
+    list [rtype dronebl $g] [rtype dronebl $g2]
+} -result {19 17}
+
+# ------------------------------------------------------------------------------------------------
+# view -- the crash, and where its value and class now come from
+# ------------------------------------------------------------------------------------------------
+
+# -- just the dronebl branch of arm:cmd:view, not the whole proc: the numeric-id branch above it
+# -- legitimately sets and reads $value and $method from the entries dict
+set viewbranch [extract_until {*\} elseif \{$ids eq "dronebl"\} \{*} {    \} else \{*}]
+
+test view-branch-found {the extracted branch really is view's dronebl branch} -body {
+    list [expr {[regexp {dronebl::lookup} $viewbranch] ? "y" : "n"}] \
+         [expr {[llength [split $viewbranch \n]] > 20 ? "y" : "n"}]
+} -result {y y}
+
+test view-no-unset-vars {the branch no longer reads $value or $method, which view never sets} -body {
+    # -- pre-patch:  if {$value eq "" || $method eq ""} { ... }
+    #    on a live bot:  can't read "value": no such variable
+    set bad {}
+    if {[regexp {\$value\M} $viewbranch]}  { lappend bad value }
+    if {[regexp {\$method\M} $viewbranch]} { lappend bad method }
+    set bad
+} -result {}
+
+# -- the real lines view uses to locate its value and class
+set viewsplit [extract_block {*set vbase \[expr*$ischan ? 2 : 1*} 3]
+
+proc viewparse {argline chanflag} {
+    global viewsplit
+    set arg $argline; set ischan $chanflag
+    eval $viewsplit
+    return [list $vals $given]
+}
+
+test view-plain {without a chan, the IP is the second word} -body {
+    viewparse {dronebl 209.204.218.247} 0
+} -result {209.204.218.247 {}}
+
+test view-class {an explicit class follows the IP} -body {
+    viewparse {dronebl 209.204.218.247 19} 0
+} -result {209.204.218.247 19}
+
+test view-chan {with a chan, both shift one word later} -body {
+    viewparse {#dallas dronebl 209.204.218.247 19} 1
+} -result {209.204.218.247 19}
+
+test view-missing-value {a missing IP is detectable, so it can be answered with usage} -body {
+    lindex [viewparse {dronebl} 0] 0
+} -result {}
+
+test view-resolves-class {view's class goes through rbl:type, so it honours the default} -body {
+    lassign [viewparse {dronebl 209.204.218.247} 0] v g
+    list [rtype dronebl $g] [rtype dronebl [lindex [viewparse {dronebl 1.2.3.4 19} 0] 1]]
+} -result {17 19}
+
+# ------------------------------------------------------------------------------------------------
+# access gate -- candronebl / canircbl are read before submitting
+# ------------------------------------------------------------------------------------------------
+
+set gateline [extract_block {*!$candronebl*!$canircbl*}]
+
+# -- evaluate the exact condition the shipped line tests
+proc gated {thelist dronebl ircbl} {
+    global gateline
+    if {![regexp {if \{(.+)\} \{\s*$} $gateline -> cond]} {
+        error "could not read the gate condition from: $gateline"
+    }
+    set list $thelist; set candronebl $dronebl; set canircbl $ircbl
+    return [expr $cond]
+}
+
+test gate-blocks {without dronebl:lvl access, a dronebl submission is refused} -body {
+    list [gated dronebl 0 0] [gated dronebl 0 1]
+} -result {1 1}
+
+test gate-allows {with access, it is not refused} -body {
+    list [gated dronebl 1 0] [gated ircbl 0 1]
+} -result {0 0}
+
+test gate-lists-separate {ircbl access does not grant dronebl access, nor the reverse} -body {
+    list [gated ircbl 1 0] [gated dronebl 0 1]
+} -result {1 1}
+
+# ------------------------------------------------------------------------------------------------
+# the two dead-variable typos in the same code path
+# ------------------------------------------------------------------------------------------------
+
+set rembody [extract_proc arm:cmd:rem]
+set addbody [extract_proc arm:cmd:add]
+
+test rem-no-dead-var {rem no longer sets norbl, a variable nothing read} -body {
+    expr {[regexp {set norbl } $rembody] ? "dead-var-present" : "ok"}
+} -result ok
+
+test rem-guards-each-list {rem refuses the one list the user has no access to} -body {
+    expr {[regexp {\$ids eq "dronebl" && \$nodronebl} $rembody] ? "ok" : "missing"}
+} -result ok
+
+test add-no-dead-var {the canircrbl typo is gone, so canircbl is actually set} -body {
+    list [expr {[regexp {set canircrbl} $addbody] ? "typo-present" : "ok"}] \
+         [expr {[regexp {set canircbl 1} $addbody] ? "ok" : "missing"}]
+} -result {ok ok}
+
+cleanupTests
