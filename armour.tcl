@@ -1052,7 +1052,7 @@ namespace eval arm {
 # ------------------------------------------------------------------------------------------------
 
 # -- this revision is used to match the DB revision for use in upgrades and migrations
-set cfg(revision) "2026122200"; # -- YYYYMMDDNN (allows for 100 revisions in a single day)
+set cfg(revision) "2026122201"; # -- YYYYMMDDNN (allows for 100 revisions in a single day)
 set cfg(version) "v5.1-custom";        # -- script version
 #set cfg(version) "v[lindex [exec grep version ./armour/.version] 1]"; # -- script version
 #set cfg(revision) [lindex [exec grep revision ./armour/.version] 1];  # -- YYYYMMDDNN (allows for 100 revisions in a single day)
@@ -7194,7 +7194,9 @@ proc arm:cmd:add {0 1 2 3 {4 ""} {5 ""}} {
         set islast 1; set method "host"
         set loop [lrange [get:val data:lasthosts $chan] 0 [expr $value - 1]] 
     } else { 
-        if {$method ne "regex" && $method ne "rname" && $method ne "text"} { set loop [split $value ,] } else { set loop $value }
+        # -- a pattern value is ONE value, never a list: [list $value] keeps foreach below from
+        # -- iterating over its words and creating a separate entry per word
+        if {$method ne "regex" && $method ne "rname" && $method ne "text"} { set loop [split $value ,] } else { set loop [list $value] }
     }
 
     foreach tvalue $loop {
@@ -20185,8 +20187,13 @@ proc update:config {sampleconf newconf ghdata} {
         }
         if {[regexp {^set cfg\(([^\)]+)\)\s+"?([^\"]*)"?.*$} $line -> var val]} {
             # -- set new config value
-            set curval [cfg:get $var]
+            # -- do NOT read the setting before testing for it: cfg:get reports a config error to
+            # -- the report channel for a setting it cannot find, so reading a genuinely new
+            # -- setting here raised a false "setting not found" alarm on every upgrade that
+            # -- introduced one -- immediately before this code handled it correctly
             variable cfg
+            set curval ""
+            if {[info exists cfg($var)]} { set curval [cfg:get $var] }
             if {![info exists cfg($var)]} {
                 # -- new setting
                 incr new
