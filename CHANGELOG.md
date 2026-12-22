@@ -5,7 +5,7 @@ see the **Security** headings and upgrade promptly.
 
 Every change ships with a `tcltest` suite under `tests/` (run `./tests/run.sh`).
 The suites load the real procedures out of `armour.tcl`, so they fail if the
-code regresses. 442 tests across 36 suites at time of writing.
+code regresses. 453 tests across 37 suites at time of writing.
 
 Releases are listed newest first.
 
@@ -14,9 +14,37 @@ Releases are listed newest first.
 ## Unreleased
 
 Five faults in the channel-scan machinery, the last-host list that
-`add black last` depends on, and an `exempt` command that exempted nobody.
+`add black last` depends on, an `exempt` command that exempted nobody, and seven
+procedures that were quietly using a namespace array as a local.
 
 ### Fixed
+
+- **Seven procedures were using a namespace array as a local, silently.** Tcl
+  resolves an unqualified variable name inside a procedure to a *local*
+  variable, so a procedure that touches a namespace array without
+  `variable <name>` gets a fresh, empty local: every write is discarded when the
+  procedure returns, every read finds nothing, and there is no error or warning
+  either way.
+
+  | procedure | array | effect |
+  |---|---|---|
+  | `arm:cmd:rem` | `data:lasthosts` | `rem <chan> last N` could never work — always "error: no hosts in memory" |
+  | `mode:rem:d` | `chan:mode` | `info exists` always false, so the procedure always returned early |
+  | `flud:lock` | `chan:mode` | the lock's `"secure"` write was discarded |
+  | `raw:join` | `nick:uhost` | the host was never recorded on join |
+  | `raw:nicknoton` | `nick:uhost` | could not see what `who` had stored |
+  | `check:floodnet` | `nick:host` | `nick:host` has no other writer, so it was never populated at all |
+  | `captcha:web:check` | `data:kicknicks` | the same block five other procedures get right, so `paranoid:klimit` never counted on this path |
+
+  The class stayed hidden because `get:val` performs its own `variable $var`
+  internally, so the `get:val` reads sitting beside the broken ones worked
+  perfectly. Only the direct `info exists`, `set` and `incr` forms fail.
+
+- **`add` and `rem` could not find last-host data for a mixed-case channel.**
+  The three command-side `data:lasthosts` reads used `$chan` while `raw:join`
+  writes `$lchan`, and a direct `info exists` is case sensitive — unlike
+  `get:val`, whose lookup is a case-insensitive regexp. Same shape as the
+  `nick:override` fault above.
 
 - **`exempt` did not exempt anyone from the join scan — its entire documented
   purpose.** `help/exempt.help` describes it as adding "a temporary exemption for

@@ -1,0 +1,236 @@
+#!/usr/bin/env tclsh
+# ------------------------------------------------------------------------------------------------
+# Armour: namespace variables must be declared in the procedures that use them (patch 44)
+#
+# Tcl resolves an unqualified variable name inside a procedure to a LOCAL variable.  A procedure
+# that touches a namespace array without `variable <name>` therefore gets a fresh, empty local:
+# every write is discarded when the procedure returns, and every read finds nothing.  There is no
+# error and no warning.  Seven procedures were doing this:
+#
+#   arm:cmd:rem          data:lasthosts   read    `rem <chan> last N` could never work -- the
+#                                                 info exists was always false, so the command
+#                                                 always answered "error: no hosts in memory"
+#   mode:rem:d           chan:mode        read    info exists always false, so it always returned
+#   flud:lock            chan:mode        write   the lock's "secure" write was discarded
+#   raw:join             nick:uhost       write   the host was never recorded on join
+#   raw:nicknoton        nick:uhost       read    could not see what `who` had stored
+#   check:floodnet       nick:host        write   nick:host has no other writer, so it was never
+#                                                 populated at all
+#   captcha:web:check    data:kicknicks   r/w     the same block five other procedures get right,
+#                                                 so paranoid:klimit never counted on this path
+#
+# These stayed hidden because get:val performs its own `variable $var` internally, so the get:val
+# reads sitting beside the broken ones worked.  Only the direct `info exists`, `set` and `incr`
+# forms fail.
+#
+# Also here: the three command-side data:lasthosts reads used $chan while raw:join writes $lchan.
+# A direct `info exists` is case sensitive -- unlike get:val, whose lookup is a case-insensitive
+# regexp -- so a channel with a capital letter in its name reported no hosts in memory.
+#
+# This file is the standing invariant for the whole class, not just these seven.
+#
+#   Usage:  tclsh tests/varscope.test
+# ------------------------------------------------------------------------------------------------
+
+package require tcltest
+namespace import ::tcltest::*
+
+set root [file join [file dirname [info script]] ..]
+set src  [file join $root armour.tcl]
+if {![file exists $src]} { puts stderr "cannot find $src"; exit 2 }
+proc slurp {path} { set fh [open $path r]; set d [read $fh]; close $fh; return $d }
+
+set text  [slurp $src]
+set lines [split $text \n]
+
+# ------------------------------------------------------------------------------------------------
+# strip anything that is not live code: comments, and the contents of double-quoted strings.
+# a log message mentioning "scan:list(leave,$chan)" is prose, not a variable access.
+# ------------------------------------------------------------------------------------------------
+
+proc code_only {line} {
+    set s [string trim $line]
+    if {[string index $s 0] eq "#"} { return "" }
+    set out ""; set inq 0; set prev ""
+    foreach ch [split $line ""] {
+        if {$ch eq "\"" && $prev ne "\\"} { set inq [expr {!$inq}]; set prev $ch; continue }
+        if {!$inq} { append out $ch }
+        set prev $ch
+    }
+    # -- drop a trailing comment on a code line
+    set h [string first "    #" $out]
+    if {$h > 0} { set out [string range $out 0 [expr {$h - 1}]] }
+    return $out
+}
+
+test strip-strings {quoted text is not treated as code} -body {
+    list [string match {*scan:list(*} [code_only {        putlog "adding $nick to scan:list(leave,$lchan)"}]] \
+         [string match {*scan:list(*} [code_only {        set scan:list(data,$lchan) $x}]]
+} -result {0 1}
+
+test strip-comments {a comment line yields no code} -body {
+    code_only {    # -- set chan:mode($lchan) "secure"}
+} -result {}
+
+# ------------------------------------------------------------------------------------------------
+# the namespace arrays: colon-bearing names only, which cannot collide with an ordinary local
+# ------------------------------------------------------------------------------------------------
+
+set nsvars {}
+foreach l $lines {
+    if {[regexp {^\s*variable\s+([A-Za-z][\w:]*)\s*(?:;|$)} $l -> v]} {
+        if {[string first ":" $v] >= 0} { lappend nsvars $v }
+    }
+}
+set nsvars [lsort -unique $nsvars]
+
+test nsvars-found {the suite can see the namespace arrays -- not vacuous} -body {
+    global nsvars
+    list [expr {[llength $nsvars] > 20 ? "many" : "only [llength $nsvars]"}] \
+         [expr {[lsearch -exact $nsvars chan:mode] >= 0 ? "ok" : "missing chan:mode"}] \
+         [expr {[lsearch -exact $nsvars data:lasthosts] >= 0 ? "ok" : "missing data:lasthosts"}]
+} -result {many ok ok}
+
+# ------------------------------------------------------------------------------------------------
+# exact procedure spans, so a use is attributed to the procedure it is really in
+# ------------------------------------------------------------------------------------------------
+
+proc proc_spans {} {
+    global lines
+    set starts {}
+    set n 0
+    foreach l $lines {
+        incr n
+        if {[regexp {^\s*proc\s+(\S+)\s+\{} $l -> p]} { lappend starts [list $n [string trim $p "{}"]] }
+    }
+    set spans {}
+    for {set i 0} {$i < [llength $starts]} {incr i} {
+        lassign [lindex $starts $i] a name
+        set b [expr {$i + 1 < [llength $starts] ? [lindex [lindex $starts [expr {$i+1}]] 0] - 1 : [llength $lines]}]
+        lappend spans [list $name $a $b]
+    }
+    return $spans
+}
+
+test spans-sane {procedure spans cover the file and do not overlap} -body {
+    set spans [proc_spans]
+    if {[llength $spans] < 300} { return "only [llength $spans] procs" }
+    set prev 0; set bad 0
+    foreach s $spans {
+        lassign $s name a b
+        if {$a <= $prev || $b < $a} { incr bad }
+        set prev $a
+    }
+    list [expr {[llength $spans] > 300 ? "many" : "few"}] $bad
+} -result {many 0}
+
+# ------------------------------------------------------------------------------------------------
+# the invariant
+# ------------------------------------------------------------------------------------------------
+
+test all-nsvars-declared {every procedure declares the namespace arrays it touches} -body {
+    global lines nsvars
+    set bad {}
+    foreach span [proc_spans] {
+        lassign $span name a b
+        set declared {}
+        for {set i $a} {$i <= $b} {incr i} {
+            set l [lindex $lines [expr {$i - 1}]]
+            foreach m [regexp -all -inline {variable\s+([A-Za-z][\w:]*)} $l] {
+                if {[string match "variable*" $m]} { continue }
+                lappend declared $m
+            }
+        }
+        for {set i $a} {$i <= $b} {incr i} {
+            set code [code_only [lindex $lines [expr {$i - 1}]]]
+            if {$code eq ""} { continue }
+            foreach m [regexp -all -inline {([a-z][\w]*(?::[\w]+)+)\(} $code] {
+                if {[string match "*(" $m]} { continue }
+                if {[lsearch -exact $nsvars $m] < 0} { continue }
+                if {[lsearch -exact $declared $m] >= 0} { continue }
+                lappend bad "$name:$i uses $m"
+            }
+        }
+    }
+    lsort -unique $bad
+} -result {}
+
+test known-offenders-fixed {the seven procedures from this patch each declare theirs} -body {
+    global lines
+    set want {
+        arm:cmd:rem        data:lasthosts
+        mode:rem:d         chan:mode
+        flud:lock          chan:mode
+        raw:join           nick:uhost
+        raw:nicknoton      nick:uhost
+        check:floodnet     nick:host
+        captcha:web:check  data:kicknicks
+    }
+    set spans [proc_spans]
+    set bad {}
+    foreach {pname var} $want {
+        set found 0
+        foreach span $spans {
+            lassign $span name a b
+            if {$name ne $pname} { continue }
+            for {set i $a} {$i <= $b} {incr i} {
+                set dl [string trim [lindex $lines [expr {$i-1}]]]
+                if {[string match "variable ${var};*" $dl] || [string match "variable ${var}" $dl] \
+                        || [string match "variable ${var} *" $dl]} {
+                    set found 1
+                }
+            }
+        }
+        if {!$found} { lappend bad "$pname does not declare $var" }
+    }
+    set bad
+} -result {}
+
+test local-shadowing-demonstrated {an undeclared namespace array silently becomes a local} -body {
+    # -- documents why this class fails silently, rather than asserting on source text
+    namespace eval ::demo {
+        variable store
+        array set store {}
+        proc broken {k v} { set store($k) $v }            ;# -- no 'variable store'
+        proc fixed   {k v} { variable store; set store($k) $v }
+        proc count {} { variable store; return [array size store] }
+    }
+    ::demo::broken a 1
+    set after_broken [::demo::count]
+    ::demo::fixed b 2
+    list $after_broken [::demo::count]
+} -result {0 1}
+
+test read-of-undeclared-finds-nothing {and a read of one finds nothing, with no error} -body {
+    namespace eval ::demo2 {
+        variable store
+        array set store {k 1}
+        proc broken {} { return [info exists store(k)] }   ;# -- no 'variable store'
+        proc fixed   {} { variable store; return [info exists store(k)] }
+    }
+    list [::demo2::broken] [::demo2::fixed]
+} -result {0 1}
+
+# ------------------------------------------------------------------------------------------------
+# data:lasthosts: the direct lookups must use the key the writer creates
+# ------------------------------------------------------------------------------------------------
+
+test lasthosts-reads-lowercased {the three command-side reads lowercase the channel} -body {
+    global text
+    list [regexp -all {info exists data:lasthosts\(\[string tolower \$chan\]\)} $text] \
+         [expr {[regexp {info exists data:lasthosts\(\$chan\)} $text] ? "raw-chan-remains" : "ok"}]
+} -result {3 ok}
+
+test lasthosts-writer-key {the writer still keys by the lowercased channel} -body {
+    global text
+    expr {[regexp {set data:lasthosts\(\$lchan\)} $text] ? "ok" : "missing"}
+} -result ok
+
+test direct-lookup-case-sensitive {info exists does not fold case, so the keys must agree} -body {
+    unset -nocomplain ::_lh
+    array set ::_lh {}
+    set ::_lh([string tolower "#Chan"]) {h1 h2}
+    list [info exists ::_lh(#Chan)] [info exists ::_lh(#chan)]
+} -result {0 1}
+
+cleanupTests

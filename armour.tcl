@@ -7113,7 +7113,7 @@ proc arm:cmd:add {0 1 2 3 {4 ""} {5 ""}} {
         set comment [arg:tail $arg $rbln]
 
         if {$method eq "last"} {
-            if {![info exists data:lasthosts($chan)]} { reply $type $target "error: no hosts in memory."; return; }
+            if {![info exists data:lasthosts([string tolower $chan])]} { reply $type $target "error: no hosts in memory."; return; }
             set method "host"
             set loop [lrange [get:val data:lasthosts $chan] 0 [expr $value - 1]] 
         } else { 
@@ -7208,7 +7208,7 @@ proc arm:cmd:add {0 1 2 3 {4 ""} {5 ""}} {
 
     set islast 0
     if {$method eq "last"} {
-        if {![info exists data:lasthosts($chan)]} { reply $type $target "error: no hosts in memory."; return; }
+        if {![info exists data:lasthosts([string tolower $chan])]} { reply $type $target "error: no hosts in memory."; return; }
         set islast 1; set method "host"
         set loop [lrange [get:val data:lasthosts $chan] 0 [expr $value - 1]] 
     } else { 
@@ -7436,6 +7436,7 @@ proc arm:cmd:rem {0 1 2 3 {4 ""} {5 ""}} {
     variable cfg;
     variable entries;     # -- dict: blacklist and whitelist entries
     variable data:idban;  # -- tracks the most recently banned ban for a given entry ID (chan,id)
+    variable data:lasthosts; # -- the last N hosts to join a channel, for 'last' entries (by chan)
     
     lassign [proc:setvars $0 $1 $2 $3 $4 $5] type stype target starget nick uh hand source chan arg 
     
@@ -7565,7 +7566,7 @@ proc arm:cmd:rem {0 1 2 3 {4 ""} {5 ""}} {
                 
         # -- cater for last N hosts
         if {$method eq "last"} {
-            if {![info exists data:lasthosts($chan)]} { reply $type $target "error: no hosts in memory."; return; }
+            if {![info exists data:lasthosts([string tolower $chan])]} { reply $type $target "error: no hosts in memory."; return; }
             set method "host"
             set loop [lrange [get:val data:lasthosts $chan] 0 [expr $value - 1]] 
         } else { 
@@ -8970,6 +8971,7 @@ proc raw:join {nick uhost hand chan} {
     set start [clock clicks]
     global botnick 
     variable cfg
+    variable nick:uhost;      # -- the user@host of a nickname (by nick)
 
     variable data:moded;      # -- tracks a channel that has recently set mode -D+d (by chan)
     variable chan:mode;       # -- the operational mode of the registered channel (by chan)
@@ -9316,6 +9318,7 @@ proc raw:join {nick uhost hand chan} {
 
 proc raw:nicknoton {server cmd text} {
     variable nick:host;  # -- the host of a nickname (by nick)
+    variable nick:uhost; # -- the user@host of a nickname (by nick)
     variable scan:list;  # -- the list of nicknames to scan in secure mode:
                          #        data,*     :  a list to be scanned: nick chan full clicks ident ip host xuser rname
                          #        nicks,*    :  the nicks being scanned
@@ -10061,6 +10064,7 @@ proc mode:add:d {nick uhost hand chan mode target} {
 proc mode:rem:d {nick uhost hand chan mode target} {
     global botnick
     variable cfg
+    variable chan:mode;   # -- the operational mode of a channel (by chan)
     variable data:moded;  # -- tracks a channel that has recently set mode -D+d (by chan); TODO: deprecated?
     # -- notify chan of visible clients
     set lchan [string tolower $chan]
@@ -11825,6 +11829,7 @@ proc check:floodnet {nick uhost hand chan {xuser ""} {rname ""}} {
     variable cfg
     variable entries;        # -- dict: blacklist and whitelist entries 
     
+    variable nick:host;      # -- the host of a nickname (by nick)
     variable flud:id;        # -- the id of a given cumulative pattern (by chan,method,value)
     variable flud:count;     # -- the count of a given cumulative pattern (by chan,id)
     variable flud:nickcount; # -- the IDs that have already been matched for a given nick (by chan,nick)
@@ -12465,6 +12470,7 @@ proc flud:lock {chan} {
     variable dbchans
     variable floodnet
     variable chanlock
+    variable chan:mode;   # -- the operational mode of a channel (by chan)
     variable data:bans
     variable voicecache
     set lockmode [cfg:get chanlock:mode $chan]
@@ -17186,6 +17192,7 @@ proc captcha:web {nick uhost ip chan {asn ""} {country ""} {subnet ""}} {
 # -- process web CAPTCHA entries
 proc captcha:web:check {} {
     variable data:captcha;  # -- holds captcha data for nick (by <nick>,chan)
+    variable data:kicknicks; # -- tracking nicknames recently kicked from chan (by 'chan,nick')
     variable scan:list
     set dokick 0; set dokb 0;
 
