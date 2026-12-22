@@ -855,7 +855,10 @@ proc loadcmds {} {
                     foreach xa [split $a ";"] {
                         set a [string trim $xa]
                         set cmd [lindex [split $a] 0]
-                        set a [lrange [split $a] 1 end]
+                        # -- pass the remainder on as TEXT, not as a Tcl list.  a list renders with
+                        # -- list quoting, so an argument beginning with '#' comes back brace-wrapped
+                        # -- ({#chan}) and every command's optional ?chan? argument stops resolving
+                        set a [arg:tail $a 1]
                         if {[info exists armbind(cmd,$cmd,pub)]} {
                             set prefix $armbind(cmd,$cmd,pub)
                             # -- redirect to cmd proc
@@ -924,7 +927,8 @@ proc loadcmds {} {
         proc $prefix:msg:$cmd {n uh h a} {
             set prefix [lindex [split [lindex [info level 0] 0] :] 2]
             set cmd [lindex [split [lindex [info level 0] 0] :] 4]
-            coroexec arm::$prefix:cmd:$cmd msg $n $uh $h [split $a]
+            # -- pass the argument on as TEXT, not as a Tcl list (see userdb:pub:cmd)
+            coroexec arm::$prefix:cmd:$cmd msg $n $uh $h $a
         }
     
         # -- allow for command shortcuts?
@@ -980,8 +984,11 @@ if {[cfg:get char:nick *] || [cfg:get char:glob *]} {
             # -- nick complete used
             if {[string index $first end] eq ":"} { set continue 1 }
 
-            if {$continue} {            
+            if {$continue} {
                 # -- initiating a command
+                # -- keep the line verbatim: the dispatches below must pass TEXT, not a Tcl list,
+                # -- or an argument beginning with '#' arrives brace-wrapped and ?chan? never resolves
+                set otext $text
                 set text [split $text]
                 set second [lindex $text 1]
 
@@ -989,11 +996,11 @@ if {[cfg:get char:nick *] || [cfg:get char:glob *]} {
                 if {[info command ask:query] ne "" && [cfg:get ask:cmdnick] eq 1 && $first ne "*"} {
                     if {$second ne "and"} {
                         # -- send to openAI plugin for 'ask' command
-                        coroexec arm::arm:cmd:ask pub $nick $uhost $hand $chan [lrange [split $text] 1 end]
+                        coroexec arm::arm:cmd:ask pub $nick $uhost $hand $chan [arg:tail $otext 1]
                         return;
                     } else {
                         # -- send to openAI plugin for 'and' command
-                        coroexec arm::arm:cmd:and pub $nick $uhost $hand $chan [lrange [split $text] 2 end]
+                        coroexec arm::arm:cmd:and pub $nick $uhost $hand $chan [arg:tail $otext 2]
                         return;
                     }
                 } else {
@@ -1006,11 +1013,11 @@ if {[cfg:get char:nick *] || [cfg:get char:glob *]} {
                     if {$res eq ""} {
                         if {$second eq "login"} {
                             # -- public channel login (with no other params, for self-login)
-                            coroexec arm::userdb:pub:login $nick $uhost $hand $chan [lrange [split $text] 2 end]
+                            coroexec arm::userdb:pub:login $nick $uhost $hand $chan [arg:tail $otext 2]
                         }
                     } else {
                         # -- result is proc name, redirect to command proc
-                        coroexec $res pub $nick $uhost $hand $chan [lrange [split $text] 2 end]
+                        coroexec $res pub $nick $uhost $hand $chan [arg:tail $otext 2]
                         return;
                     }
                 }
@@ -1045,7 +1052,7 @@ namespace eval arm {
 # ------------------------------------------------------------------------------------------------
 
 # -- this revision is used to match the DB revision for use in upgrades and migrations
-set cfg(revision) "2026103101"; # -- YYYYMMDDNN (allows for 100 revisions in a single day)
+set cfg(revision) "2026122200"; # -- YYYYMMDDNN (allows for 100 revisions in a single day)
 set cfg(version) "v5.1-custom";        # -- script version
 #set cfg(version) "v[lindex [exec grep version ./armour/.version] 1]"; # -- script version
 #set cfg(revision) [lindex [exec grep revision ./armour/.version] 1];  # -- YYYYMMDDNN (allows for 100 revisions in a single day)
@@ -6941,6 +6948,16 @@ proc arm:cmd:add {0 1 2 3 {4 ""} {5 ""}} {
 
     lassign [proc:setvars $0 $1 $2 $3 $4 $5] type stype target starget nick uh hand source chan arg 
 
+    # -- pull a double-quoted value out of the argument before anything parses it, so that a text,
+    # -- regex or rname pattern may contain spaces.  a single space-free placeholder stands in its
+    # -- place, which leaves every word index below unchanged; the real value is restored once the
+    # -- value has been parsed out.  must run before the -unban block, which re-joins on whitespace
+    set qvalue ""; set qarg $arg
+    if {[regexp -indices -- {"([^"]+)"} $arg _qall _qval]} {
+        set qvalue [string range $arg [lindex $_qval 0] [lindex $_qval 1]]
+        set arg [string replace $arg [lindex $_qall 0] [lindex $_qall 1] "\x01VALUE\x01"]
+    }
+
     # -- pull the -unban flag out of the argument before anything parses it, so it cannot end up
     # -- in the value, the action, or the stored reason
     set dounban 0
@@ -6962,9 +6979,12 @@ proc arm:cmd:add {0 1 2 3 {4 ""} {5 ""}} {
         set action [string tolower [lindex $arg 3]]
         set chan [userdb:get:chan $user $chan];
     }
+    # -- put the quoted value back now that the word positions have been read
+    if {$qvalue ne "" && $value eq "\x01VALUE\x01"} { set value $qvalue }
     set cid [db:get id channels chan $chan]
     if {![userdb:isAllowed $nick $cmd $chan $type]} { return; }
-    set log "$chan [string trim $arg]"; set log [string trimright $log " "]
+    # -- log the line as it was typed, not the placeholder-substituted copy
+    set log "$chan [string trim $qarg]"; set log [string trimright $log " "]
 
     set usage 0;
     set method [string tolower $method]
@@ -11908,7 +11928,7 @@ proc check:floodnet {nick uhost hand chan {xuser ""} {rname ""}} {
 
         set clength [llength $types]
 
-        putlog "\002types:\002 $types"
+        debug 4 "\002check:floodnet:\002 types: $types"
                 
         foreach type $types {
             switch -- $type {
@@ -11921,7 +11941,7 @@ proc check:floodnet {nick uhost hand chan {xuser ""} {rname ""}} {
                 r   { set array "adapt:r"; set exp $rregex     }
             }
 
-            putlog "\002looping type:\002 $type array: $array exp: [join $exp]"
+            debug 4 "\002check:floodnet:\002 looping type: $type array: $array exp: [join $exp]"
             
             # -- get longtype string from ltypes array
             set ltype [get:val adapt:ltypes $type]
@@ -11951,7 +11971,7 @@ proc check:floodnet {nick uhost hand chan {xuser ""} {rname ""}} {
                         set count [subst $value($chan,$exp)]
                         debug 4 "check:floodnet: count: $count -- required joins: $joins"
                     } else {
-                        putlog "check:floodnet: \002skipping adaptive match count increase\002 chan: $chan -- nick: $snick -- exp: $exp -- current count: $count"
+                        debug 4 "check:floodnet: \002skipping adaptive match count increase\002 chan: $chan -- nick: $snick -- exp: $exp -- current count: $count"
                     }
 
                     if {$count >= $joins} {
@@ -12089,7 +12109,7 @@ proc check:floodnet {nick uhost hand chan {xuser ""} {rname ""}} {
 
         # -- avoid double matching if called from WHO and ID was already matched
         if {$id in [get:val flud:nickcount $chan,$snick] && $whoscan} { 
-            putlog "check:floodnet: \002skipping cumulative entry:\002 chan: $chan -- nick: $snick -- id: $id -- \002nickcount: [get:val flud:nickcount $chan,$snick]\002"
+            debug 4 "check:floodnet: \002skipping cumulative entry:\002 chan: $chan -- nick: $snick -- id: $id -- \002nickcount: [get:val flud:nickcount $chan,$snick]\002"
             continue; 
         }
         
@@ -12216,7 +12236,7 @@ proc check:floodnet {nick uhost hand chan {xuser ""} {rname ""}} {
                                 
                                 set mask "*!*@$host"
                                 # -- track kick reason
-                                putlog "\002check:floodnet: setting kreason($chan,$nick) to $reason\002"
+                                debug 4 "\002check:floodnet:\002 setting kreason($chan,$nick) to $reason"
                                 set kreason($chan,$nick) $reason
                                 # -- add mask to ban queue if doesn't exist
                                 if {$mask ni $blist} { lappend blist $mask }
